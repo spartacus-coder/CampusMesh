@@ -233,7 +233,13 @@ describe("Web Stores Suite", () => {
     expect(callStore.callState).toBe(CallState.IDLE);
     expect(callStore.isCallActive).toBe(false);
 
-    // Start outgoing call
+    // Refuse calling before identity is loaded
+    await expect(
+      callStore.startCall("fp-peer-bob", "Bob", "VIDEO"),
+    ).rejects.toThrow(/identity is unlocked/);
+
+    // Configure real identity fingerprint and start outgoing call
+    callStore.setLocalFingerprint("fp-local-alice");
     await callStore.startCall("fp-peer-bob", "Bob", "VIDEO");
     expect(callStore.callState).toBe(CallState.OUTGOING_RINGING);
     expect(callStore.peerFingerprint).toBe("fp-peer-bob");
@@ -270,9 +276,9 @@ describe("Web Stores Suite", () => {
     expect(callStore.callState).toBe(CallState.INCOMING_RINGING);
     expect(callStore.peerName).toBe("Alice Display");
 
-    // Accept incoming call
+    // Accept incoming call -> CONNECTING (never CONNECTED before ICE flows!)
     await callStore.acceptCall();
-    expect(callStore.callState).toBe(CallState.CONNECTED);
+    expect(callStore.callState).toBe(CallState.CONNECTING);
     expect(callStore.isCallActive).toBe(true);
 
     callStore.endCall();

@@ -3,6 +3,7 @@ import { ref, computed } from "vue";
 import { useThemeStore } from "../stores/theme";
 import { useIdentityStore } from "../stores/identity";
 import { useNetworkStore } from "../stores/network";
+import { useCallStore } from "../stores/call";
 import { nativeService } from "../services/native";
 import {
   Shield,
@@ -28,6 +29,42 @@ import { LoRaSerialAdapter } from "@campusmesh/transport";
 const themeStore = useThemeStore();
 const identityStore = useIdentityStore();
 const networkStore = useNetworkStore();
+const callStore = useCallStore();
+
+const customIceJson = ref(JSON.stringify(callStore.iceServers, null, 2));
+const iceSaveMessage = ref<string | null>(null);
+const iceProbeResult = ref<string | null>(null);
+const isProbingIce = ref(false);
+
+function saveCustomIceServers() {
+  iceSaveMessage.value = null;
+  try {
+    const parsed = JSON.parse(customIceJson.value) as RTCIceServer[];
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error("Provide a non-empty JSON array of RTCIceServer objects");
+    }
+    callStore.setIceServers(parsed);
+    iceSaveMessage.value = "ICE/TURN configuration saved locally.";
+  } catch (err) {
+    iceSaveMessage.value =
+      err instanceof Error ? `Invalid JSON: ${err.message}` : "Invalid JSON";
+  }
+}
+
+async function runIceConnectivityProbe(relayOnly: boolean) {
+  isProbingIce.value = true;
+  iceProbeResult.value = null;
+  try {
+    const res = await callStore.testIceConnectivity(relayOnly);
+    const list =
+      res.gatheredTypes.length > 0 ? res.gatheredTypes.join(", ") : "none";
+    iceProbeResult.value = res.error
+      ? `Probe error: ${res.error} (gathered: ${list})`
+      : `Gathered candidates: ${list}${relayOnly && !res.hasRelay ? " — No TURN relay candidate found; carrier-NAT calls may fail." : ""}`;
+  } finally {
+    isProbingIce.value = false;
+  }
+}
 
 const loraAdapter = new LoRaSerialAdapter();
 const isWebSerialSupported = loraAdapter.isSupported;
@@ -513,6 +550,56 @@ async function handleExportBackup() {
           }}
         </Button>
       </div>
+    </section>
+
+    <!-- Calling ICE / Custom TURN Servers Card -->
+    <section class="rounded-xl border border-border bg-surface p-5 space-y-3">
+      <div class="flex items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold text-textPrimary">
+            Voice & Video Calling: ICE / Custom TURN
+          </h2>
+          <p class="text-xs text-textSecondary">
+            Default uses free public STUN. Without a TURN relay, calls across
+            strict carrier NAT (4G/5G CGNAT) may fail to connect.
+          </p>
+        </div>
+      </div>
+      <textarea
+        v-model="customIceJson"
+        rows="4"
+        class="w-full rounded-lg border border-border bg-background p-2.5 text-[11px] font-mono text-textPrimary focus:outline-hidden focus:ring-2 focus:ring-primary"
+      ></textarea>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="default" @click="saveCustomIceServers">
+          Save ICE Servers
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          :disabled="isProbingIce"
+          @click="runIceConnectivityProbe(false)"
+        >
+          {{ isProbingIce ? "Probing…" : "Test Connectivity" }}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          :disabled="isProbingIce"
+          @click="runIceConnectivityProbe(true)"
+        >
+          Test Relay-Only (TURN)
+        </Button>
+      </div>
+      <p v-if="iceSaveMessage" class="text-xs text-textSecondary">
+        {{ iceSaveMessage }}
+      </p>
+      <p
+        v-if="iceProbeResult"
+        class="text-xs font-mono bg-surface-subtle p-2 rounded border border-borderSubtle text-textPrimary"
+      >
+        {{ iceProbeResult }}
+      </p>
     </section>
 
     <!-- Local Persistence Diagnostics Card -->

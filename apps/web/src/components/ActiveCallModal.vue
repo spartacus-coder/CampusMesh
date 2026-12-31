@@ -67,13 +67,13 @@ const hasRemoteVideo = computed(() => {
 
 const statusLabel = computed(() => {
   if (callStore.callState === CallState.OUTGOING_RINGING) {
-    return "Ringing peer...";
+    return callStore.isRemoteRinging ? "Ringing…" : "Calling…";
   }
-  if (callStore.connectionStatus === "connecting") {
-    return `Connecting audio... (${callStore.formattedDuration})`;
+  if (callStore.callState === CallState.CONNECTING) {
+    return "Connecting audio…";
   }
-  if (callStore.connectionStatus === "disconnected") {
-    return `Reconnecting... (${callStore.formattedDuration})`;
+  if (callStore.callState === CallState.RECONNECTING) {
+    return `Reconnecting… (${callStore.formattedDuration})`;
   }
   return callStore.formattedDuration;
 });
@@ -190,6 +190,36 @@ onUnmounted(() => {
           class="font-mono text-xs text-textMuted bg-surface-subtle/80 px-2.5 py-0.5 rounded-full border border-borderSubtle"
         >
           {{ statusLabel }}
+        </span>
+      </div>
+
+      <!-- Call Stats & Remote Mute Status Row -->
+      <div
+        v-if="callStore.remoteAudioMuted || callStore.callStats"
+        class="w-full flex flex-wrap items-center justify-center gap-2 z-10 shrink-0 text-[10px] text-textMuted"
+      >
+        <Badge
+          v-if="callStore.remoteAudioMuted"
+          variant="outline"
+          class="text-[10px] gap-1 border-amber-500/50 text-amber-400"
+        >
+          <MicOff class="h-3 w-3" />
+          Peer muted
+        </Badge>
+        <span
+          v-if="callStore.callStats"
+          class="font-mono bg-surface-subtle/70 px-2 py-0.5 rounded border border-borderSubtle"
+        >
+          {{ callStore.callStats.candidateType }}
+          <template v-if="callStore.callStats.rttMs !== null">
+            · {{ callStore.callStats.rttMs }}ms
+          </template>
+          <template v-if="callStore.callStats.packetLossPct !== null">
+            · {{ callStore.callStats.packetLossPct }}% loss
+          </template>
+          <template v-if="callStore.callStats.bitrateKbps !== null">
+            · {{ callStore.callStats.bitrateKbps }} kbps
+          </template>
         </span>
       </div>
 
