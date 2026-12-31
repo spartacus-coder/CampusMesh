@@ -11,6 +11,7 @@ export * from "./signaling-client";
 export * from "./swarm-adapter";
 export * from "./webrtc-transport";
 export * from "./transport-manager";
+export * from "./nostr-adapter";
 
 import type { PeerConnectionState } from "@campusmesh/shared-types";
 
