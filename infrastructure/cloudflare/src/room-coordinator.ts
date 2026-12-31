@@ -28,19 +28,21 @@ interface PendingAuth {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-interface DurableObjectStateLike {
+export interface DurableObjectStorageLike {
+  get?<T>(key: string): Promise<T | undefined>;
+  put?(key: string, value: unknown): Promise<void>;
+  delete?(key: string): Promise<boolean>;
+  list?<T>(options?: { prefix?: string }): Promise<Map<string, T>>;
+  setAlarm?(time: number): Promise<void>;
+  deleteAll?(): Promise<void>;
+}
+
+export interface DurableObjectStateLike {
   acceptWebSocket?(ws: WebSocket, tags?: string[]): void;
   getWebSockets?(tag?: string): WebSocket[];
   getTags?(ws: WebSocket): string[];
   setWebSocketAutoResponse?(pair: unknown): void;
-  storage?: {
-    get?<T>(key: string): Promise<T | undefined>;
-    put?(key: string, value: unknown): Promise<void>;
-    delete?(key: string): Promise<boolean>;
-    list?<T>(options?: { prefix?: string }): Promise<Map<string, T>>;
-    setAlarm?(time: number): Promise<void>;
-    deleteAll?(): Promise<void>;
-  };
+  storage?: DurableObjectStorageLike;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -100,16 +102,60 @@ async function verifyEd25519Challenge(
   }
 }
 
+export const MAILBOX_KEY_PREFIX = "mbx:";
+
+export function makeMailboxKey(
+  recipientFp: string,
+  timestamp: number,
+  id: string,
+): string {
+  const paddedTs = String(timestamp).padStart(15, "0");
+  return `${MAILBOX_KEY_PREFIX}${recipientFp}:${paddedTs}:${id}`;
+}
+
 export class RoomCoordinator {
   private sockets = new Map<string, WebSocket>();
   private authenticatedFps = new Set<string>();
   private pendingAuth = new Map<string, PendingAuth>();
-  private mailbox = new Map<string, MailboxRecord>();
+  private rateLimits = new Map<string, { count: number; resetAt: number }>();
 
   constructor(
     public state: DurableObjectStateLike | null,
     public env: Env,
-  ) {}
+  ) {
+    // Enable zero-wake ping/pong auto-response on Cloudflare hibernation sockets
+    if (this.state?.setWebSocketAutoResponse) {
+      const PairCtor = (
+        globalThis as unknown as {
+          WebSocketRequestResponsePair?: new (
+            req: string,
+            res: string,
+          ) => unknown;
+        }
+      ).WebSocketRequestResponsePair;
+      if (PairCtor) {
+        this.state.setWebSocketAutoResponse(new PairCtor("ping", "pong"));
+      }
+    }
+  }
+
+  private getStorage(): DurableObjectStorageLike | undefined {
+    return this.state?.storage;
+  }
+
+  private checkFingerprintRateLimit(fingerprint: string): boolean {
+    const now = Date.now();
+    const rec = this.rateLimits.get(fingerprint);
+    if (!rec || now >= rec.resetAt) {
+      this.rateLimits.set(fingerprint, { count: 1, resetAt: now + 60_000 });
+      return true;
+    }
+    if (rec.count >= SIGNALING_LIMITS.RATE_LIMIT_PER_MINUTE) {
+      return false;
+    }
+    rec.count += 1;
+    return true;
+  }
 
   private getSocket(fingerprint: string): WebSocket | undefined {
     let ws = this.sockets.get(fingerprint);
@@ -171,15 +217,20 @@ export class RoomCoordinator {
           msg.type === "chat_message" ||
           msg.type === "mailbox_deposit"
         ) {
-          await this.depositMailbox(
+          const ok = await this.depositMailbox(
             msg.senderFingerprint,
             msg.targetFingerprint,
             msg.data,
           );
-          return new Response(JSON.stringify({ status: "deposited_mailbox" }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
+          return new Response(
+            JSON.stringify({
+              status: ok ? "deposited_mailbox" : "mailbox_capacity_exceeded",
+            }),
+            {
+              status: ok ? 200 : 429,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
         } else {
           return new Response(JSON.stringify({ status: "peer_offline" }), {
             status: 200,
@@ -192,7 +243,6 @@ export class RoomCoordinator {
     }
 
     const upgradeHeader = request.headers.get("Upgrade");
-
     if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade request", {
         status: 426,
@@ -220,8 +270,6 @@ export class RoomCoordinator {
     }
 
     const activeSockets = this.getAllSockets();
-
-    // Check room capacity limit (Fail-closed mesh scaling rule: max 8 clients per room)
     if (
       activeSockets.size >= SIGNALING_LIMITS.MAX_CLIENTS_PER_ROOM &&
       !activeSockets.has(fingerprint)
@@ -245,7 +293,6 @@ export class RoomCoordinator {
     const pair = new globalObj.WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
 
-    // Cloudflare Hibernation support
     if (this.state?.acceptWebSocket) {
       this.state.acceptWebSocket(server, [fingerprint]);
     } else if (server.accept) {
@@ -254,7 +301,6 @@ export class RoomCoordinator {
 
     this.sockets.set(fingerprint, server);
 
-    // Issue cryptographic Ed25519 challenge BEFORE accepting any frames or delivering mail
     const nonce = generateNonceHex();
     const authTimer = setTimeout(() => {
       if (!this.authenticatedFps.has(fingerprint)) {
@@ -283,13 +329,7 @@ export class RoomCoordinator {
       this.rejectAndClose(fingerprint, server, "CHALLENGE_SEND_FAILED");
     }
 
-    // Schedule cleanup alarm (15 minutes from now)
-    if (this.state?.storage?.setAlarm) {
-      const expiration =
-        Date.now() + SIGNALING_LIMITS.ROOM_EXPIRATION_SECONDS * 1000;
-      await this.state.storage.setAlarm(expiration);
-    }
-
+    await this.scheduleNextAlarm();
     this.setupSocketListeners(server, fingerprint);
 
     return new Response(null, {
@@ -401,7 +441,6 @@ export class RoomCoordinator {
     this.pendingAuth.delete(senderFp);
     this.authenticatedFps.add(senderFp);
 
-    // Send auth_ok
     if (ws.readyState === 1) {
       ws.send(
         JSON.stringify({
@@ -412,7 +451,6 @@ export class RoomCoordinator {
       );
     }
 
-    // Now inform the authenticated client of existing authenticated peers in the room
     const existingPeers = Array.from(this.getAllSockets().keys()).filter(
       (fp) => fp !== senderFp && this.authenticatedFps.has(fp),
     );
@@ -426,12 +464,9 @@ export class RoomCoordinator {
       );
     }
 
-    // Deliver any pending offline messages from mailbox only AFTER auth succeeds
     await this.deliverPendingMailbox(senderFp, ws);
     return true;
   }
-
-  // --- Cloudflare Hibernation Handlers ---
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
     let fingerprint = "";
@@ -489,9 +524,6 @@ export class RoomCoordinator {
     });
   }
 
-  /**
-   * Test helper / internal check for whether a fingerprint completed Ed25519 challenge-response.
-   */
   public isAuthenticated(fingerprint: string): boolean {
     return this.authenticatedFps.has(fingerprint);
   }
@@ -499,6 +531,13 @@ export class RoomCoordinator {
   public async handleMessage(senderFp: string, rawData: string | ArrayBuffer) {
     if (typeof rawData !== "string") return;
     if (rawData.length > SIGNALING_LIMITS.MAX_MESSAGE_BYTES) return;
+
+    // Fast path for plain text heartbeat
+    if (rawData === "ping") {
+      const sock = this.getSocket(senderFp);
+      if (sock && sock.readyState === 1) sock.send("pong");
+      return;
+    }
 
     let parsed: unknown;
     try {
@@ -512,7 +551,6 @@ export class RoomCoordinator {
     const msg: SignalingRoomMessage = parsed;
     const senderSocket = this.getSocket(senderFp);
 
-    // Handle Ed25519 challenge-response authentication
     if (msg.type === "auth") {
       if (senderSocket) {
         await this.verifyAuthMessage(senderFp, msg, senderSocket);
@@ -520,10 +558,23 @@ export class RoomCoordinator {
       return;
     }
 
-    // Drop ANY non-auth frame from an unauthenticated socket (except when there's a pending challenge)
     if (!this.authenticatedFps.has(senderFp)) {
       if (senderSocket && this.pendingAuth.has(senderFp)) {
         this.rejectAndClose(senderFp, senderSocket, "AUTH_REQUIRED");
+      }
+      return;
+    }
+
+    // Per-fingerprint rate limit inside DO
+    if (!this.checkFingerprintRateLimit(senderFp)) {
+      if (senderSocket && senderSocket.readyState === 1) {
+        senderSocket.send(
+          JSON.stringify({
+            type: "auth_error",
+            senderFingerprint: "server",
+            data: { error: "RATE_LIMIT_EXCEEDED" },
+          }),
+        );
       }
       return;
     }
@@ -533,6 +584,17 @@ export class RoomCoordinator {
         senderSocket.send(
           JSON.stringify({ type: "pong", senderFingerprint: "server" }),
         );
+      }
+      return;
+    }
+
+    if (msg.type === "mailbox_ack") {
+      const ackData = msg.data as { ids?: unknown } | undefined;
+      if (Array.isArray(ackData?.ids)) {
+        const validIds = ackData.ids.filter(
+          (id): id is string => typeof id === "string",
+        );
+        await this.acknowledgeMailbox(senderFp, validIds);
       }
       return;
     }
@@ -572,7 +634,6 @@ export class RoomCoordinator {
       return;
     }
 
-    // Direct relay or Inter-DO forwarding to target peer (offers, answers, candidates)
     if (msg.targetFingerprint) {
       const targetSocket = this.authenticatedFps.has(msg.targetFingerprint)
         ? this.getSocket(msg.targetFingerprint)
@@ -590,7 +651,6 @@ export class RoomCoordinator {
       return;
     }
 
-    // Broadcast to all other authenticated peers in the room
     const allSockets = this.getAllSockets();
     for (const [otherFp, socket] of allSockets.entries()) {
       if (
@@ -617,7 +677,6 @@ export class RoomCoordinator {
 
     if (!wasAuth) return;
 
-    // Broadcast peer departure to authenticated peers
     const allSockets = this.getAllSockets();
     for (const [otherFp, socket] of allSockets.entries()) {
       if (this.authenticatedFps.has(otherFp) && socket.readyState === 1) {
@@ -660,32 +719,33 @@ export class RoomCoordinator {
     }
   }
 
-  private async deliverPendingMailbox(fingerprint: string, socket: WebSocket) {
-    this.purgeExpiredMailbox();
-    const pending: MailboxRecord[] = [];
-    for (const [id, record] of this.mailbox.entries()) {
-      if (record.recipientFingerprint === fingerprint) {
-        pending.push(record);
-        this.mailbox.delete(id);
-      }
-    }
+  /**
+   * Delivers pending records for recipient WITHOUT deleting them.
+   * Records are removed only after recipient sends `mailbox_ack { ids }`.
+   */
+  private async deliverPendingMailbox(
+    fingerprint: string,
+    socket: WebSocket,
+  ): Promise<void> {
+    await this.purgeExpiredMailbox();
+    const storage = this.getStorage();
+    if (!storage?.list) return;
 
-    if (this.state?.storage?.list) {
-      try {
-        const stored = await this.state.storage.list<MailboxRecord>({
-          prefix: "mbx_",
-        });
-        for (const [key, record] of stored.entries()) {
-          if (record.recipientFingerprint === fingerprint) {
-            pending.push(record);
-            if (this.state.storage.delete) {
-              await this.state.storage.delete(key);
-            }
-          }
+    const pending: MailboxRecord[] = [];
+    const prefix = `${MAILBOX_KEY_PREFIX}${fingerprint}:`;
+    try {
+      const stored = await storage.list<MailboxRecord>({ prefix });
+      const now = Date.now();
+      for (const [key, record] of stored.entries()) {
+        if (record.expiresAt <= now) {
+          if (storage.delete) await storage.delete(key);
+          continue;
         }
-      } catch (err) {
-        console.warn("[DO] Failed reading mailbox from storage:", err);
+        pending.push(record);
       }
+    } catch (err) {
+      console.warn("[DO] Failed reading mailbox from storage:", err);
+      return;
     }
 
     if (pending.length > 0 && socket.readyState === 1) {
@@ -699,15 +759,58 @@ export class RoomCoordinator {
     }
   }
 
+  /**
+   * Deletes mailbox records owned by `recipientFp` whose IDs appear in `ids`.
+   */
+  public async acknowledgeMailbox(
+    recipientFp: string,
+    ids: string[],
+  ): Promise<number> {
+    const storage = this.getStorage();
+    if (!storage?.list || !storage?.delete || ids.length === 0) return 0;
+
+    const idSet = new Set(ids);
+    const prefix = `${MAILBOX_KEY_PREFIX}${recipientFp}:`;
+    let deleted = 0;
+    const stored = await storage.list<MailboxRecord>({ prefix });
+    for (const [key, record] of stored.entries()) {
+      if (idSet.has(record.id)) {
+        await storage.delete(key);
+        deleted += 1;
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * Persists an offline encrypted envelope exclusively in DO storage.
+   * Keyed `mbx:<recipientFp>:<ts>:<id>` with per-recipient and per-sender caps.
+   */
   private async depositMailbox(
     senderFp: string,
     targetFp: string,
     data: unknown,
-  ) {
-    this.purgeExpiredMailbox();
-    if (this.mailbox.size >= SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_ROOM) {
+  ): Promise<boolean> {
+    await this.purgeExpiredMailbox();
+    const storage = this.getStorage();
+    if (!storage?.put || !storage?.list) {
+      console.warn("[DO] Storage unavailable; cannot deposit mailbox message");
+      return false;
+    }
+
+    const prefix = `${MAILBOX_KEY_PREFIX}${targetFp}:`;
+    const existing = await storage.list<MailboxRecord>({ prefix });
+    let senderCount = 0;
+    for (const record of existing.values()) {
+      if (record.senderFingerprint === senderFp) senderCount += 1;
+    }
+
+    if (
+      existing.size >= SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_ROOM ||
+      senderCount >= SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_SENDER
+    ) {
       const socket = this.getSocket(senderFp);
-      if (socket) {
+      if (socket && socket.readyState === 1) {
         socket.send(
           JSON.stringify({
             type: "mailbox_deliver",
@@ -716,11 +819,11 @@ export class RoomCoordinator {
           }),
         );
       }
-      return;
+      return false;
     }
 
-    const id = `mbx_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const now = Date.now();
+    const id = `m_${now}_${Math.random().toString(36).substring(2, 8)}`;
     const record: MailboxRecord = {
       id,
       recipientFingerprint: targetFp,
@@ -729,39 +832,79 @@ export class RoomCoordinator {
       createdAt: now,
       expiresAt: now + SIGNALING_LIMITS.MAILBOX_TTL_SECONDS * 1000,
     };
-    this.mailbox.set(id, record);
 
-    if (this.state?.storage?.put) {
-      try {
-        await this.state.storage.put(id, record);
-      } catch (err) {
-        console.warn("[DO] Failed writing mailbox to storage:", err);
-      }
-    }
+    const key = makeMailboxKey(targetFp, now, id);
+    await storage.put(key, record);
+    await this.scheduleNextAlarm();
+    return true;
   }
 
-  public purgeExpiredMailbox(): number {
-    const now = Date.now();
+  /**
+   * Purges expired records directly from DO storage and returns the count purged.
+   */
+  public async purgeExpiredMailbox(now = Date.now()): Promise<number> {
+    const storage = this.getStorage();
+    if (!storage?.list || !storage?.delete) return 0;
+
     let purged = 0;
-    for (const [id, record] of this.mailbox.entries()) {
+    const all = await storage.list<MailboxRecord>({
+      prefix: MAILBOX_KEY_PREFIX,
+    });
+    for (const [key, record] of all.entries()) {
       if (record.expiresAt <= now) {
-        this.mailbox.delete(id);
-        purged++;
+        await storage.delete(key);
+        purged += 1;
       }
     }
     return purged;
   }
 
-  public getMailboxCount(): number {
-    return this.mailbox.size;
+  public async getMailboxCount(recipientFp?: string): Promise<number> {
+    const storage = this.getStorage();
+    if (!storage?.list) return 0;
+    const prefix = recipientFp
+      ? `${MAILBOX_KEY_PREFIX}${recipientFp}:`
+      : MAILBOX_KEY_PREFIX;
+    const all = await storage.list<MailboxRecord>({ prefix });
+    return all.size;
   }
 
-  async alarm() {
-    this.purgeExpiredMailbox();
+  private async scheduleNextAlarm(): Promise<void> {
+    const storage = this.getStorage();
+    if (!storage?.setAlarm) return;
+
+    let nextExpiry =
+      Date.now() + SIGNALING_LIMITS.ROOM_EXPIRATION_SECONDS * 1000;
+
+    if (storage.list) {
+      const all = await storage.list<MailboxRecord>({
+        prefix: MAILBOX_KEY_PREFIX,
+      });
+      for (const record of all.values()) {
+        if (record.expiresAt < nextExpiry) {
+          nextExpiry = record.expiresAt;
+        }
+      }
+    }
+
+    await storage.setAlarm(nextExpiry);
+  }
+
+  /**
+   * Purges ONLY expired records from storage. NEVER calls deleteAll() while records remain!
+   */
+  async alarm(): Promise<void> {
+    await this.purgeExpiredMailbox();
+    const remaining = await this.getMailboxCount();
+    if (remaining > 0) {
+      await this.scheduleNextAlarm();
+      return;
+    }
     const active = this.getAllSockets();
-    if (active.size === 0 && this.mailbox.size === 0) {
-      if (this.state?.storage?.deleteAll) {
-        await this.state.storage.deleteAll();
+    if (active.size === 0 && remaining === 0) {
+      const storage = this.getStorage();
+      if (storage?.deleteAll) {
+        await storage.deleteAll();
       }
     }
   }

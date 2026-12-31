@@ -7,7 +7,9 @@ export const SIGNALING_LIMITS = {
   ROOM_EXPIRATION_SECONDS: 900, // 15 minutes TTL for empty rooms
   MAX_MESSAGE_BYTES: 65536, // 64 KB signaling & envelope frame
   MAILBOX_TTL_SECONDS: 86400, // 24 hours TTL for offline mailbox
-  MAX_MAILBOX_MESSAGES_PER_ROOM: 100, // Hard ceiling to prevent DO SQLite quota exhaustion
+  MAX_MAILBOX_MESSAGES_PER_ROOM: 100, // Hard ceiling per recipient
+  MAX_MAILBOX_MESSAGES_PER_SENDER: 25, // Per-sender spam ceiling
+  RATE_LIMIT_PER_MINUTE: 60, // Per-fingerprint rate limit inside DO
   AUTH_TIMEOUT_MS: 5000, // Close unauthenticated sockets after 5 seconds
   AUTH_CLOCK_SKEW_MS: 300_000, // 5 minute clock skew tolerance on auth timestamp
 } as const;

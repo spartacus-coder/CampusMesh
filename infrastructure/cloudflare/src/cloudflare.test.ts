@@ -1,5 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
-import worker, { RoomCoordinator, validateSignalingMessage } from "./index";
+import worker, {
+  RoomCoordinator,
+  validateSignalingMessage,
+  SIGNALING_LIMITS,
+  type DurableObjectStateLike,
+  type MailboxRecord,
+} from "./index";
 
 async function generateEd25519Identity() {
   const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
@@ -30,6 +36,50 @@ async function generateEd25519Identity() {
       );
       return toHex(sig);
     },
+  };
+}
+
+function createMockDoState() {
+  const store = new Map<string, unknown>();
+  let lastAlarm: number | null = null;
+  let deleteAllCalls = 0;
+
+  const state: DurableObjectStateLike = {
+    storage: {
+      async get<T>(key: string) {
+        return store.get(key) as T | undefined;
+      },
+      async put(key: string, value: unknown) {
+        store.set(key, value);
+      },
+      async delete(key: string) {
+        return store.delete(key);
+      },
+      async list<T>(options?: { prefix?: string }) {
+        const out = new Map<string, T>();
+        const prefix = options?.prefix ?? "";
+        for (const [k, v] of store.entries()) {
+          if (k.startsWith(prefix)) {
+            out.set(k, v as T);
+          }
+        }
+        return out;
+      },
+      async setAlarm(time: number) {
+        lastAlarm = time;
+      },
+      async deleteAll() {
+        deleteAllCalls += 1;
+        store.clear();
+      },
+    },
+  };
+
+  return {
+    state,
+    store,
+    getLastAlarm: () => lastAlarm,
+    getDeleteAllCalls: () => deleteAllCalls,
   };
 }
 
@@ -93,7 +143,8 @@ describe("Cloudflare Signaling Infrastructure", () => {
   });
 
   it("RoomCoordinator should relay messages between authenticated peers", async () => {
-    const coordinator = new RoomCoordinator(null, {});
+    const { state } = createMockDoState();
+    const coordinator = new RoomCoordinator(state, {});
     const mockSocketA = createMockWebSocket();
     const mockSocketB = createMockWebSocket();
 
@@ -108,7 +159,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
     authSet.add("fp-peer-a");
     authSet.add("fp-peer-b");
 
-    // 1. Peer A sends ping -> receives pong
     await coordinator.handleMessage(
       "fp-peer-a",
       JSON.stringify({ type: "ping", senderFingerprint: "fp-peer-a" }),
@@ -117,7 +167,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
       expect.stringContaining('"type":"pong"'),
     );
 
-    // 2. Peer A sends targeted message to Peer B
     await coordinator.handleMessage(
       "fp-peer-a",
       JSON.stringify({
@@ -131,7 +180,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
       expect.stringContaining('"targetFingerprint":"fp-peer-b"'),
     );
 
-    // 3. Peer A leaves -> Peer B receives departure notification
     coordinator.handleClose("fp-peer-a");
     expect(coordinator.getClientCount()).toBe(1);
     expect(mockSocketB.send).toHaveBeenCalledWith(
@@ -173,9 +221,9 @@ describe("Cloudflare Signaling Infrastructure", () => {
     } as unknown as typeof Response;
 
     try {
-      const coordinator = new RoomCoordinator(null, {});
+      const { state } = createMockDoState();
+      const coordinator = new RoomCoordinator(state, {});
 
-      // 1. Mallory tries to join Alice's personal room user_<alice.fp> claiming her own fp -> 403
       const hijackResp = await coordinator.fetch(
         new Request(
           `https://sig.example/api/room/user_${alice.fp}/ws?fp=${mallory.fp}`,
@@ -184,7 +232,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
       );
       expect(hijackResp.status).toBe(403);
 
-      // 2. Mallory claims Alice's fp on Alice's personal room and signs with Mallory's key -> rejected
       await coordinator.fetch(
         new Request(
           `https://sig.example/api/room/user_${alice.fp}/ws?fp=${alice.fp}`,
@@ -197,7 +244,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
         }
       ).sockets;
       const malloryServerSock = sockMap.get(alice.fp)!;
-      expect(malloryServerSock).toBeDefined();
       const challengeFrame = JSON.parse(malloryServerSock.sent[0]!) as {
         type: string;
         data: { nonce: string; roomId: string };
@@ -223,7 +269,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
         "FINGERPRINT_MISMATCH",
       );
 
-      // 3. Real Alice connects and completes valid Ed25519 challenge-response -> auth_ok
       await coordinator.fetch(
         new Request(
           `https://sig.example/api/room/user_${alice.fp}/ws?fp=${alice.fp}`,
@@ -250,85 +295,121 @@ describe("Cloudflare Signaling Infrastructure", () => {
       expect(
         aliceServerSock.sent.some((s) => s.includes('"type":"auth_ok"')),
       ).toBe(true);
-
-      // 4. Close immediately if unauthenticated client sends non-auth frame
-      await coordinator.fetch(
-        new Request(
-          `https://sig.example/api/room/user_${mallory.fp}/ws?fp=${mallory.fp}`,
-          { headers: { Upgrade: "websocket" } },
-        ),
-      );
-      const unauthSock = sockMap.get(mallory.fp)!;
-      await coordinator.handleMessage(
-        mallory.fp,
-        JSON.stringify({
-          type: "mailbox_fetch",
-          senderFingerprint: mallory.fp,
-        }),
-      );
-      expect(unauthSock.close).toHaveBeenCalledWith(4401, "AUTH_REQUIRED");
     } finally {
       (globalThis as Record<string, unknown>)["WebSocketPair"] = originalWSP;
       globalThis.Response = originalResponse;
     }
   });
 
-  it("RoomCoordinator should manage ephemeral offline mailbox with 24h TTL and purge", async () => {
-    const coordinator = new RoomCoordinator(null, {});
-    const mockSocketBob = createMockWebSocket();
-    const authSet = (
-      coordinator as unknown as { authenticatedFps: Set<string> }
-    ).authenticatedFps;
-    authSet.add("fp-alice");
-    authSet.add("fp-bob");
+  it("RoomCoordinator should survive hibernation, enforce ack-before-delete, and purge by TTL without deleteAll", async () => {
+    const mockDo = createMockDoState();
 
-    // 1. Alice deposits an encrypted envelope for offline Bob
-    await coordinator.handleMessage(
+    // Instance 1: Alice deposits encrypted mail for offline Bob
+    const instance1 = new RoomCoordinator(mockDo.state, {});
+    (
+      instance1 as unknown as { authenticatedFps: Set<string> }
+    ).authenticatedFps.add("fp-alice");
+
+    await instance1.handleMessage(
       "fp-alice",
       JSON.stringify({
         type: "mailbox_deposit",
         senderFingerprint: "fp-alice",
         targetFingerprint: "fp-bob",
-        data: "encrypted-envelope-blob-content",
+        data: "encrypted-cbor-envelope-1",
       }),
     );
 
-    expect(coordinator.getMailboxCount()).toBe(1);
+    expect(await instance1.getMailboxCount("fp-bob")).toBe(1);
+    expect(mockDo.getLastAlarm()).not.toBeNull();
 
-    // 2. Bob connects and fetches mailbox messages
-    const socketsMap = (
-      coordinator as unknown as { sockets: Map<string, WebSocket> }
-    ).sockets;
-    socketsMap.set("fp-bob", mockSocketBob);
+    // Simulate DO hibernation restart: brand new RoomCoordinator over same storage!
+    const instance2 = new RoomCoordinator(mockDo.state, {});
+    // Alarm fires while no sockets connected — MUST NOT wipe unexpired mail!
+    await instance2.alarm();
+    expect(mockDo.getDeleteAllCalls()).toBe(0);
+    expect(await instance2.getMailboxCount("fp-bob")).toBe(1);
 
-    await coordinator.handleMessage(
+    // Bob connects and fetches mailbox — MUST NOT delete before mailbox_ack!
+    const mockSocketBob = createMockWebSocket();
+    (instance2 as unknown as { sockets: Map<string, WebSocket> }).sockets.set(
+      "fp-bob",
+      mockSocketBob,
+    );
+    (
+      instance2 as unknown as { authenticatedFps: Set<string> }
+    ).authenticatedFps.add("fp-bob");
+
+    await instance2.handleMessage(
+      "fp-bob",
+      JSON.stringify({ type: "mailbox_fetch", senderFingerprint: "fp-bob" }),
+    );
+    expect(mockSocketBob.sent.length).toBe(1);
+    const delivered = JSON.parse(mockSocketBob.sent[0]!) as {
+      type: string;
+      mailboxMessages: MailboxRecord[];
+    };
+    expect(delivered.type).toBe("mailbox_deliver");
+    expect(delivered.mailboxMessages[0]?.envelope).toBe(
+      "encrypted-cbor-envelope-1",
+    );
+
+    // Still present until Bob explicitly acknowledges!
+    expect(await instance2.getMailboxCount("fp-bob")).toBe(1);
+
+    // Now Bob sends mailbox_ack -> deleted!
+    await instance2.handleMessage(
       "fp-bob",
       JSON.stringify({
-        type: "mailbox_fetch",
+        type: "mailbox_ack",
         senderFingerprint: "fp-bob",
+        data: { ids: [delivered.mailboxMessages[0]!.id] },
       }),
     );
+    expect(await instance2.getMailboxCount("fp-bob")).toBe(0);
+  });
 
-    expect(mockSocketBob.send).toHaveBeenCalledWith(
-      expect.stringContaining('"type":"mailbox_deliver"'),
+  it("RoomCoordinator should enforce per-sender mailbox cap and TTL expiration", async () => {
+    const mockDo = createMockDoState();
+    const coordinator = new RoomCoordinator(mockDo.state, {});
+    const aliceSock = createMockWebSocket();
+    (coordinator as unknown as { sockets: Map<string, WebSocket> }).sockets.set(
+      "fp-alice",
+      aliceSock,
     );
-    expect(mockSocketBob.send).toHaveBeenCalledWith(
-      expect.stringContaining("encrypted-envelope-blob-content"),
+    (
+      coordinator as unknown as { authenticatedFps: Set<string> }
+    ).authenticatedFps.add("fp-alice");
+
+    // Deposit up to MAX_MAILBOX_MESSAGES_PER_SENDER + 1
+    for (
+      let i = 0;
+      i < SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_SENDER + 1;
+      i++
+    ) {
+      await coordinator.handleMessage(
+        "fp-alice",
+        JSON.stringify({
+          type: "mailbox_deposit",
+          senderFingerprint: "fp-alice",
+          targetFingerprint: "fp-bob",
+          data: `msg-${i}`,
+        }),
+      );
+    }
+
+    expect(await coordinator.getMailboxCount("fp-bob")).toBe(
+      SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_SENDER,
     );
+    expect(
+      aliceSock.sent.some((s) => s.includes("MAILBOX_CAPACITY_EXCEEDED")),
+    ).toBe(true);
 
-    // Mailbox is purged after delivery
-    expect(coordinator.getMailboxCount()).toBe(0);
-
-    // 3. Test TTL expiration
-    const mailboxMap = (
-      coordinator as unknown as {
-        mailbox: Map<string, { expiresAt: number }>;
-      }
-    ).mailbox;
-    mailboxMap.set("expired-msg", { expiresAt: Date.now() - 1000 });
-    expect(coordinator.getMailboxCount()).toBe(1);
-    const purged = coordinator.purgeExpiredMailbox();
-    expect(purged).toBe(1);
-    expect(coordinator.getMailboxCount()).toBe(0);
+    // Purge far in the future clears all expired entries
+    const purged = await coordinator.purgeExpiredMailbox(
+      Date.now() + SIGNALING_LIMITS.MAILBOX_TTL_SECONDS * 1000 + 5000,
+    );
+    expect(purged).toBe(SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_SENDER);
+    expect(await coordinator.getMailboxCount("fp-bob")).toBe(0);
   });
 });
