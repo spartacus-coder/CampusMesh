@@ -1,4 +1,6 @@
 export * from "./envelope";
+export * from "./cbor";
+export * from "./secure-envelope";
 
 import type { WireEnvelope } from "@campusmesh/shared-types";
 
