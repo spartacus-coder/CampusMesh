@@ -46,30 +46,53 @@ $SK$ initializes the root key of the Double Ratchet engine.
 
 ---
 
-## 3. Wire Envelope Specification
+## 3. SecureEnvelope v1 (CBOR Binary Wire Format)
 
-Every packet transmitted over WebRTC DataChannels or stored in outbox queues adheres to the canonical Zod schema:
+Every direct chat message, delivery acknowledgement, call signal, and DTN bundle is carried inside a canonical **RFC 8949 CBOR-encoded, Ed25519-signed `SecureEnvelope` v1** (`packages/protocol/src/secure-envelope.ts`):
 
-```json
+```ts
 {
-  "$schema": "https://campusmesh.org/schemas/envelope/v1.json",
-  "version": 1,
-  "id": "urn:uuid:f47ac10b-58cc-4372-a567-0e02b2c3d479",
-  "type": "MESSAGE",
-  "conversationId": "conv_9f83a04b",
-  "senderFingerprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "timestamp": 1793923200000,
-  "sequenceNumber": 42,
-  "ratchetHeader": {
-    "dhPublicKey": "<base64url-x25519-public-key>",
-    "previousChainLength": 3,
-    "messageIndex": 0
-  },
-  "payloadCiphertext": "<base64url-aes-256-gcm-ciphertext>",
-  "authTag": "<base64url-16-byte-tag>",
-  "signature": "<base64url-ed25519-signature-over-header-and-ciphertext>"
+  v: 1,
+  id: string,                    // Unique message/envelope ID (replay dedupe key)
+  senderEdPk: Uint8Array,        // 32-byte Ed25519 public key
+  recipientFp: string,           // SHA-256 hex fingerprint of recipient Ed25519 key
+  ts: number,                    // Unix epoch ms
+  kind: "chat" | "ack" | "call" | "file-meta" | "group" | "dtn",
+  header:
+    | { mode: "ratchet"; dh: string; pn: number; n: number }
+    | { mode: "sealed"; epk: string; nonce: string },
+  ciphertext: Uint8Array,        // AES-256-GCM (ratchet) or XChaCha20-Poly1305 (sealed box)
+  iv?: Uint8Array,               // 12-byte GCM IV when mode === "ratchet"
+  sig: Uint8Array,               // 64-byte Ed25519 signature over canonical CBOR of all fields above
 }
 ```
+
+### Verification Pipeline (Receiver)
+
+1. Decode canonical CBOR (strictly rejecting trailing bytes and forbidden keys).
+2. Verify `sig` with Ed25519 over the canonical CBOR encoding of `{v, id, senderEdPk, recipientFp, ts, kind, header, ciphertext, iv?}`.
+3. Assert `SHA-256(senderEdPk) === claimedSenderFingerprint` and `recipientFp === localFingerprint`.
+4. Reject duplicates via bounded `ReplayDedupeCache` keyed by `id`.
+5. Decrypt using either:
+   - **Double Ratchet** (`AES-256-GCM` with AAD bound to `{v, id, senderEdPk, recipientFp, ts, kind}`), persisting updated session state via `IStoragePort`; or
+   - **Sealed Box** (ephemeral X25519 + HKDF-SHA256 + `XChaCha20-Poly1305`, AAD bound) for first-contact messages and call signals.
+
+---
+
+## 3.1 Authenticated WebSocket Signaling Handshake
+
+The Cloudflare Durable Object signaling server **never trusts the `?fp=` query parameter alone**:
+
+1. Client connects to `/api/room/<roomId>/ws?fp=<claimedFp>`.
+2. Server responds with `{ type: "challenge", data: { nonce, roomId } }` and starts a **5-second auth timeout**.
+3. Client signs `${nonce}|${roomId}|${ts}` with its Ed25519 identity key and sends `{ type: "auth", data: { edPk, sig, ts } }`.
+4. Server verifies `SHA-256(edPk) === claimedFp`, asserts owner-only access on `user_<fp>` rooms, verifies the Ed25519 signature via WebCrypto, and only then replies `auth_ok`, announces room peers, or delivers queued mailbox messages.
+
+---
+
+## 3.2 Legacy WireEnvelope Schema (Deprecated Reference)
+
+> **Note:** Previous v1.0.x builds used a JSON `WireEnvelope` format without active `network.ts` wiring. `SecureEnvelope` v1 replaces plaintext JSON on all active transports.
 
 ---
 

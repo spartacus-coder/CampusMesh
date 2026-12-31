@@ -144,6 +144,10 @@ export const useIdentityStore = defineStore("identity", () => {
     return identityManager.generateQrPayload();
   }
 
+  function getActiveSession(): ActiveIdentitySession | null {
+    return identityManager.getActiveSession();
+  }
+
   function clearMnemonicBackup() {
     mnemonicBackupPhrase.value = null;
   }
@@ -164,6 +168,7 @@ export const useIdentityStore = defineStore("identity", () => {
     exportBackup,
     importBackup,
     getQrPayload,
+    getActiveSession,
     clearMnemonicBackup,
   };
 });

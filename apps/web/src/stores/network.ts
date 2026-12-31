@@ -9,6 +9,7 @@ import {
   type DtnInventory,
   type DtnRequest,
   type DtnAck,
+  type CryptoDropMetrics,
 } from "@campusmesh/shared-types";
 import {
   DexieStorageAdapter,
@@ -20,7 +21,15 @@ import { useChatStore } from "./chat";
 import { useCallStore } from "./call";
 import { useContactsStore } from "./contacts";
 import { useIdentityStore } from "./identity";
-import { DtnRouter, type CallSignal } from "@campusmesh/messaging";
+import {
+  DtnRouter,
+  SessionManager,
+  createLogger,
+  type CallSignal,
+} from "@campusmesh/messaging";
+import { signMessage } from "@campusmesh/crypto";
+import { base64UrlToBytes } from "@campusmesh/identity";
+import { encodeSecureEnvelopeCbor } from "@campusmesh/protocol";
 import {
   nativeService,
   type LanPeer,
@@ -62,8 +71,252 @@ export const useNetworkStore = defineStore("network", () => {
   const swarmPeers = ref<Record<string, SwarmPeerInfo>>({});
   const gatewayPeerFingerprint = ref<string | null>(null);
   const autobaseGroupKeys = ref<Record<string, string>>({});
+  const cryptoDropMetrics = ref<CryptoDropMetrics>({
+    invalidFormat: 0,
+    invalidSignature: 0,
+    fingerprintMismatch: 0,
+    replayDropped: 0,
+    decryptionFailed: 0,
+    untrustedPlaintextDropped: 0,
+  });
   let lanInterval: ReturnType<typeof setInterval> | null = null;
   let swarmListenersInitialized = false;
+  const networkLogger = createLogger("NetworkStore", "warn");
+  const pendingDtnTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const DTN_FALLBACK_TIMEOUT_MS = 8000;
+
+  let sessionManager: SessionManager | null = null;
+  let sessionManagerFp = "";
+
+  function bytesToHexLocal(bytes: Uint8Array): string {
+    let out = "";
+    for (let i = 0; i < bytes.byteLength; i++) {
+      out += bytes[i]!.toString(16).padStart(2, "0");
+    }
+    return out;
+  }
+
+  function ensureSessionManager(): SessionManager | null {
+    let activeSession;
+    try {
+      activeSession = useIdentityStore().getActiveSession();
+    } catch {
+      return null;
+    }
+    if (!activeSession) return null;
+
+    if (
+      !sessionManager ||
+      sessionManagerFp !== activeSession.identity.fingerprint
+    ) {
+      sessionManager = new SessionManager({
+        storage: getStorage(),
+        localFingerprint: activeSession.identity.fingerprint,
+        ed25519KeyPair: activeSession.ed25519KeyPair,
+        x25519KeyPair: activeSession.x25519KeyPair,
+        logger: networkLogger,
+      });
+      sessionManagerFp = activeSession.identity.fingerprint;
+      void sessionManager.loadPersistedSessions().catch((err) => {
+        networkLogger.warn("Failed loading persisted ratchet sessions", err);
+      });
+    }
+
+    // Sync known contact public keys into SessionManager
+    try {
+      const contactsStore = useContactsStore();
+      for (const c of contactsStore.contacts) {
+        if (
+          c.ed25519PublicKey &&
+          c.x25519PublicKey &&
+          !sessionManager.getPeerKeys(c.fingerprint)
+        ) {
+          try {
+            sessionManager.registerPeerKeys({
+              fingerprint: c.fingerprint,
+              ed25519PublicKey: base64UrlToBytes(c.ed25519PublicKey),
+              x25519PublicKey: base64UrlToBytes(c.x25519PublicKey),
+            });
+          } catch (err) {
+            networkLogger.warn(
+              `Rejected invalid key material for contact ${c.fingerprint}`,
+              err,
+            );
+          }
+        }
+      }
+    } catch {
+      // Contacts store not yet ready
+    }
+
+    syncDropMetrics();
+    return sessionManager;
+  }
+
+  function syncDropMetrics() {
+    if (sessionManager) {
+      cryptoDropMetrics.value = sessionManager.getMetrics();
+    }
+  }
+
+  function clearCryptoSession() {
+    if (sessionManager) {
+      sessionManager.clearInMemoryKeys();
+      sessionManager = null;
+      sessionManagerFp = "";
+    }
+    for (const timer of pendingDtnTimers.values()) {
+      clearTimeout(timer);
+    }
+    pendingDtnTimers.clear();
+  }
+
+  function wrapSecureEnvelopeBase64(cborBytes: Uint8Array): string {
+    return JSON.stringify({
+      __cm_se: 1,
+      b64: uint8ToBase64(cborBytes),
+    });
+  }
+
+  function unwrapSecureEnvelopeBytes(raw: unknown): Uint8Array | null {
+    if (raw instanceof Uint8Array) {
+      return raw;
+    }
+    if (typeof raw === "object" && raw !== null) {
+      const obj = raw as Record<string, unknown>;
+      if (obj.__cm_se === 1 && typeof obj.b64 === "string") {
+        try {
+          return base64ToUint8(obj.b64);
+        } catch {
+          return null;
+        }
+      }
+    }
+    if (typeof raw === "string") {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && parsed.__cm_se === 1 && typeof parsed.b64 === "string") {
+          return base64ToUint8(parsed.b64);
+        }
+      } catch {
+        // Not a JSON envelope wrapper
+      }
+    }
+    return null;
+  }
+
+  async function decryptAndProcessEnvelope(
+    raw: unknown,
+    claimedSenderFp: string | undefined,
+    context: string,
+  ): Promise<boolean> {
+    const sm = ensureSessionManager();
+    const cborBytes = unwrapSecureEnvelopeBytes(raw);
+    if (!cborBytes) {
+      if (sm) {
+        sm.recordUntrustedPlaintextDrop(context);
+        syncDropMetrics();
+      } else {
+        cryptoDropMetrics.value = {
+          ...cryptoDropMetrics.value,
+          untrustedPlaintextDropped:
+            cryptoDropMetrics.value.untrustedPlaintextDropped + 1,
+        };
+        networkLogger.warn(`Dropped untrusted plaintext frame (${context})`);
+      }
+      return false;
+    }
+    if (!sm) {
+      networkLogger.warn(
+        `Cannot decrypt SecureEnvelope (${context}): vault is locked`,
+      );
+      return false;
+    }
+
+    const result = await sm.decryptEnvelopeBytes(cborBytes, claimedSenderFp);
+    syncDropMetrics();
+    if (!result) return false;
+
+    try {
+      const payload = JSON.parse(
+        new TextDecoder().decode(result.plaintext),
+      ) as Record<string, unknown>;
+
+      if (
+        result.kind === "chat" ||
+        result.kind === "group" ||
+        result.kind === "dtn"
+      ) {
+        ingestIncomingChatPayload(payload, result.senderFingerprint, {
+          sendAck: result.kind !== "group",
+          notify: result.kind !== "dtn",
+        });
+      } else if (result.kind === "ack") {
+        if (payload.messageId && payload.deliveryState) {
+          const msgId = payload.messageId as string;
+          const pendingTimer = pendingDtnTimers.get(msgId);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            pendingDtnTimers.delete(msgId);
+          }
+          const chatStore = useChatStore();
+          const convId =
+            (payload.conversationId as string) ||
+            `conv-${result.senderFingerprint}`;
+          chatStore.updateMessageDelivery(
+            convId,
+            msgId,
+            payload.deliveryState as DeliveryState,
+          );
+        }
+      } else if (result.kind === "call") {
+        handleIncomingCallSignalFrame(result.senderFingerprint, payload);
+      }
+      return true;
+    } catch (err) {
+      networkLogger.warn(`Malformed decrypted payload (${context})`, err);
+      return false;
+    }
+  }
+
+  function scheduleDtnFallback(
+    messageId: string,
+    localFingerprint: string,
+    recipientFingerprint: string,
+    encryptedPayloadB64: string,
+  ) {
+    const existing = pendingDtnTimers.get(messageId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      pendingDtnTimers.delete(messageId);
+      const router = getDtnRouter(localFingerprint);
+      void router
+        .createEnvelope(recipientFingerprint, encryptedPayloadB64)
+        .catch((err) => {
+          networkLogger.warn("Failed queueing DTN fallback envelope", err);
+        });
+    }, DTN_FALLBACK_TIMEOUT_MS);
+    pendingDtnTimers.set(messageId, timer);
+  }
+
+  function attachSignalingAuthSigner() {
+    if (!signalingClient) return;
+    try {
+      const activeSession = useIdentityStore().getActiveSession();
+      if (!activeSession) {
+        signalingClient.setAuthSigner(undefined);
+        return;
+      }
+      const { ed25519KeyPair } = activeSession;
+      signalingClient.setAuthSigner({
+        ed25519PublicKeyHex: bytesToHexLocal(ed25519KeyPair.publicKey),
+        signChallenge: (message: Uint8Array) =>
+          bytesToHexLocal(signMessage(message, ed25519KeyPair.privateKey)),
+      });
+    } catch (err) {
+      networkLogger.warn("Failed attaching signaling auth signer", err);
+    }
+  }
 
   let signalingClient: SignalingClient | null = null;
   let peerTransport: WebRtcPeerTransport | null = null;
@@ -439,21 +692,18 @@ export const useNetworkStore = defineStore("network", () => {
           try {
             const text = new TextDecoder().decode(data);
             const packet = JSON.parse(text) as Record<string, unknown>;
-            if (
-              packet.type === "chat_ack" &&
-              packet.messageId &&
-              packet.deliveryState
-            ) {
-              const chatStore = useChatStore();
-              const convId =
-                (packet.conversationId as string) || `conv-${peerFp}`;
-              chatStore.updateMessageDelivery(
-                convId,
-                packet.messageId as string,
-                packet.deliveryState as DeliveryState,
+            if (packet.type === "chat_ack") {
+              void decryptAndProcessEnvelope(
+                packet.envelope,
+                peerFp,
+                "webrtc:cm-control:chat_ack",
               );
             } else if (packet.type === "call_signal" && packet.signal) {
-              handleIncomingCallSignalFrame(peerFp, packet.signal);
+              void decryptAndProcessEnvelope(
+                packet.signal,
+                peerFp,
+                "webrtc:cm-control:call_signal",
+              );
             } else if (
               packet.type === "swarm_gateway_hello" ||
               packet.type === "swarm_deliver"
@@ -515,19 +765,16 @@ export const useNetworkStore = defineStore("network", () => {
                 .ingestEnvelopes(packet.envelopes as DtnEnvelope[])
                 .then((res) => {
                   for (const env of res.delivered) {
-                    try {
-                      const msg = JSON.parse(env.encryptedPayload) as Record<
-                        string,
-                        unknown
-                      >;
-                      ingestIncomingChatPayload(msg, env.senderFingerprint, {
-                        sendAck: false,
-                      });
-                      const ack = router.createAck(env.id);
-                      sendControlToPeer(peerFp, { type: "dtn_ack", ack });
-                    } catch {
-                      // Ignore malformed payload
-                    }
+                    void decryptAndProcessEnvelope(
+                      env.encryptedPayload,
+                      env.senderFingerprint,
+                      "dtn_batch",
+                    ).then((ok) => {
+                      if (ok) {
+                        const ack = router.createAck(env.id);
+                        sendControlToPeer(peerFp, { type: "dtn_ack", ack });
+                      }
+                    });
                   }
                 });
             } else if (packet.type === "dtn_ack" && packet.ack) {
@@ -567,13 +814,7 @@ export const useNetworkStore = defineStore("network", () => {
         }
 
         if (channel === "cm-messages") {
-          try {
-            const text = new TextDecoder().decode(data);
-            const msg = JSON.parse(text) as Record<string, unknown>;
-            ingestIncomingChatPayload(msg, peerFp);
-          } catch (err) {
-            console.warn("Failed to process incoming P2P message:", err);
-          }
+          void decryptAndProcessEnvelope(data, peerFp, "webrtc:cm-messages");
         }
       };
     }
@@ -607,67 +848,43 @@ export const useNetworkStore = defineStore("network", () => {
         }
       };
 
-      signalingClient.onChatMessage = (_senderFp, data) => {
-        try {
-          const msg =
-            typeof data === "string"
-              ? (JSON.parse(data) as Record<string, unknown>)
-              : (data as Record<string, unknown>);
-          ingestIncomingChatPayload(msg, _senderFp);
-        } catch (err) {
-          console.warn(
-            "Failed to process incoming signaling chat message:",
-            err,
-          );
-        }
+      signalingClient.onChatMessage = (senderFp, data) => {
+        void decryptAndProcessEnvelope(
+          data,
+          senderFp,
+          "signaling:chat_message",
+        );
       };
 
-      signalingClient.onChatAck = (_senderFp, data) => {
-        try {
-          const ack =
-            typeof data === "string"
-              ? JSON.parse(data)
-              : (data as Record<string, unknown>);
-          if (ack.messageId && ack.deliveryState) {
-            const chatStore = useChatStore();
-            const convId =
-              (ack.conversationId as string) || `conv-${_senderFp}`;
-            chatStore.updateMessageDelivery(
-              convId,
-              ack.messageId as string,
-              ack.deliveryState as DeliveryState,
-            );
-          }
-        } catch {
-          // Ignore malformed ack
-        }
+      signalingClient.onChatAck = (senderFp, data) => {
+        void decryptAndProcessEnvelope(data, senderFp, "signaling:chat_ack");
       };
 
       signalingClient.onMailboxMessages = (records) => {
+        const ackIds: string[] = [];
+        const tasks: Promise<void>[] = [];
         for (const rec of records) {
-          try {
-            const r = rec as { envelope?: string; senderFingerprint?: string };
-            if (!r.envelope) continue;
-            const msg = JSON.parse(r.envelope) as Record<string, unknown>;
-            // Skip ephemeral call/control payloads if any accidentally hit mailbox
-            if (
-              typeof msg.type === "string" &&
-              (msg.type.startsWith("call_") ||
-                msg.type === "chat_ack" ||
-                msg.type === "offer" ||
-                msg.type === "answer" ||
-                msg.type === "candidate")
-            ) {
-              continue;
-            }
-            if (!msg.content && !msg.contentType) continue;
-            ingestIncomingChatPayload(msg, r.senderFingerprint || "peer", {
-              notify: false,
-            });
-          } catch {
-            // Ignore malformed mailbox record
-          }
+          const r = rec as {
+            id?: string;
+            envelope?: string;
+            senderFingerprint?: string;
+          };
+          if (!r.envelope) continue;
+          tasks.push(
+            decryptAndProcessEnvelope(
+              r.envelope,
+              r.senderFingerprint,
+              "signaling:mailbox",
+            ).then((ok) => {
+              if (ok && r.id) ackIds.push(r.id);
+            }),
+          );
         }
+        void Promise.all(tasks).then(() => {
+          if (ackIds.length > 0) {
+            signalingClient?.ackMailbox(ackIds);
+          }
+        });
       };
 
       signalingClient.onOffer = async (senderFp, offer) => {
@@ -689,30 +906,55 @@ export const useNetworkStore = defineStore("network", () => {
         }
       };
 
-      // Wire WebRTC Voice & Video Call Signaling Engine
+      // Wire WebRTC Voice & Video Call Signaling Engine (encrypted + signed SecureEnvelope)
       const callStore = useCallStore();
       callStore.setSignalDispatcher((signal) => {
-        if (
-          signalingClient &&
-          signalingState.value === SignalingState.CONNECTED
-        ) {
-          signalingClient.sendCallSignal(signal.recipientFingerprint, signal);
-        } else if (peerTransport) {
-          const bytes = new TextEncoder().encode(
-            JSON.stringify({ type: "call_signal", signal }),
+        const sm = ensureSessionManager();
+        if (!sm || !sm.getPeerKeys(signal.recipientFingerprint)) {
+          networkLogger.warn(
+            `Cannot dispatch call signal to ${signal.recipientFingerprint}: peer identity keys unknown`,
           );
-          peerTransport.sendData(
-            signal.recipientFingerprint,
-            "cm-control",
-            bytes,
-          );
+          return;
         }
+        void sm
+          .encryptJson({
+            recipientFingerprint: signal.recipientFingerprint,
+            kind: "call",
+            payload: signal,
+            forceSealedBox: true,
+          })
+          .then(({ cborBytes }) => {
+            const wrapped = wrapSecureEnvelopeBase64(cborBytes);
+            if (
+              signalingClient &&
+              signalingState.value === SignalingState.CONNECTED
+            ) {
+              signalingClient.sendCallSignal(
+                signal.recipientFingerprint,
+                wrapped,
+              );
+            }
+            if (peerTransport) {
+              const bytes = new TextEncoder().encode(
+                JSON.stringify({ type: "call_signal", signal: wrapped }),
+              );
+              peerTransport.sendData(
+                signal.recipientFingerprint,
+                "cm-control",
+                bytes,
+              );
+            }
+          })
+          .catch((err) => {
+            networkLogger.warn("Failed encrypting outgoing call signal", err);
+          });
       });
 
       signalingClient.onCallSignal = (senderFp, data) => {
-        handleIncomingCallSignalFrame(senderFp, data);
+        void decryptAndProcessEnvelope(data, senderFp, "signaling:call_signal");
       };
     }
+    attachSignalingAuthSigner();
   }
 
   async function connectUserSignaling(localFingerprint: string) {
@@ -854,76 +1096,8 @@ export const useNetworkStore = defineStore("network", () => {
       recipientFingerprint,
     };
 
-    const jsonStr = JSON.stringify(payload);
+    const sm = ensureSessionManager();
     let delivered = false;
-    const bytes = new TextEncoder().encode(jsonStr);
-    if (peerTransport) {
-      delivered = peerTransport.sendData(
-        recipientFingerprint,
-        "cm-messages",
-        bytes,
-      );
-    }
-
-    // Direct LAN TCP socket delivery (<5ms zero-cloud) if peer discovered on local Wi-Fi
-    const lanPeer = lanPeers.value[recipientFingerprint];
-    if (lanPeer?.ip && lanPeer.port > 0) {
-      void nativeService
-        .sendLanDirect(lanPeer.ip, lanPeer.port, jsonStr)
-        .then((ok) => {
-          if (ok) {
-            setDirectLan(true);
-          }
-        });
-    }
-
-    // Holepunch Hyperswarm Direct/Topic delivery (Desktop .exe native or via Hybrid Gateway)
-    const encodedBase64 = uint8ToBase64(bytes);
-    if (desktopSwarmAdapter && swarmStatus.value === "online") {
-      void desktopSwarmAdapter
-        .sendDirect(recipientFingerprint, bytes)
-        .catch(() => {});
-      void deriveTopicHex("cm:peer", recipientFingerprint).then((topicHex) => {
-        void desktopSwarmAdapter?.broadcast(topicHex, bytes).catch(() => {});
-      });
-    } else if (gatewaySwarmAdapter?.getGatewayPeer()) {
-      void deriveTopicHex("cm:peer", recipientFingerprint).then((topicHex) => {
-        sendControlToPeer(gatewaySwarmAdapter!.getGatewayPeer()!, {
-          type: "swarm_publish",
-          topicHex,
-          payload: encodedBase64,
-        });
-      });
-    }
-
-    // Also transmit via signaling gateway to guarantee delivery over 4G/5G mobile carrier NAT
-    if (signalingClient && signalingState.value === SignalingState.CONNECTED) {
-      signalingClient.sendChatMessage(recipientFingerprint, payload);
-    }
-
-    // Also transmit via Air-Gapped Wi-Fi Direct if active
-    if (nativeService.isAndroid && isAirGappedMeshActive.value) {
-      nativeService.sendWifiDirectMessage(jsonStr).catch(() => {});
-      const blePeer = Object.values(blePeers.value).find(
-        (p) =>
-          p.deviceAddress === recipientFingerprint ||
-          (p.fingerprintHash &&
-            recipientFingerprint.startsWith(p.fingerprintHash)),
-      );
-      if (blePeer) {
-        nativeService
-          .sendBleMessage(blePeer.deviceAddress, jsonStr)
-          .catch(() => {});
-      }
-    }
-
-    // Epidemic Store-and-Forward DTN Envelope creation
-    try {
-      const router = getDtnRouter(localFingerprint);
-      void router.createEnvelope(recipientFingerprint, jsonStr).catch(() => {});
-    } catch {
-      // Ignore
-    }
 
     const storedMsg: StoredMessage = {
       id: messageId,
@@ -933,12 +1107,128 @@ export const useNetworkStore = defineStore("network", () => {
       content: text,
       contentType: MessageType.TEXT,
       timestamp,
-      deliveryState: delivered ? DeliveryState.DELIVERED : DeliveryState.SENT,
+      deliveryState: DeliveryState.SAVED_LOCALLY,
       isOutgoing: true,
     };
 
     const chatStore = useChatStore();
     void chatStore.appendMessage(storedMsg);
+
+    // Strictly enforce E2EE: every outbound payload must be encrypted into SecureEnvelope CBOR
+    if (!sm || !sm.getPeerKeys(recipientFingerprint)) {
+      networkLogger.warn(
+        `Refusing to send plaintext to ${recipientFingerprint}: peer public keys unavailable or vault locked`,
+      );
+      return storedMsg;
+    }
+
+    void sm
+      .encryptJson({
+        id: messageId,
+        recipientFingerprint,
+        kind: "chat",
+        payload,
+        ts: timestamp,
+      })
+      .then(({ envelope, cborBytes }) => {
+        const encodedBase64 = uint8ToBase64(cborBytes);
+        const wrappedStr = wrapSecureEnvelopeBase64(cborBytes);
+        // Verify envelope is CBOR-encoded ciphertext
+        const verifyBytes = encodeSecureEnvelopeCbor(envelope);
+
+        if (peerTransport) {
+          delivered = peerTransport.sendData(
+            recipientFingerprint,
+            "cm-messages",
+            verifyBytes,
+          );
+          if (delivered) {
+            chatStore.updateMessageDelivery(
+              targetConvId,
+              messageId,
+              DeliveryState.SENT,
+            );
+          }
+        }
+
+        // Direct LAN TCP socket delivery (<5ms zero-cloud) with encrypted envelope only
+        const lanPeer = lanPeers.value[recipientFingerprint];
+        if (lanPeer?.ip && lanPeer.port > 0) {
+          void nativeService
+            .sendLanDirect(lanPeer.ip, lanPeer.port, wrappedStr)
+            .then((ok) => {
+              if (ok) {
+                setDirectLan(true);
+              }
+            });
+        }
+
+        // Holepunch Hyperswarm Direct/Topic delivery with encrypted CBOR bytes
+        if (desktopSwarmAdapter && swarmStatus.value === "online") {
+          void desktopSwarmAdapter
+            .sendDirect(recipientFingerprint, verifyBytes)
+            .catch((err) =>
+              networkLogger.debug("Swarm sendDirect failed", err),
+            );
+          void deriveTopicHex("cm:peer", recipientFingerprint).then(
+            (topicHex) => {
+              void desktopSwarmAdapter
+                ?.broadcast(topicHex, verifyBytes)
+                .catch((err) =>
+                  networkLogger.debug("Swarm broadcast failed", err),
+                );
+            },
+          );
+        } else if (gatewaySwarmAdapter?.getGatewayPeer()) {
+          void deriveTopicHex("cm:peer", recipientFingerprint).then(
+            (topicHex) => {
+              sendControlToPeer(gatewaySwarmAdapter!.getGatewayPeer()!, {
+                type: "swarm_publish",
+                topicHex,
+                payload: encodedBase64,
+              });
+            },
+          );
+        }
+
+        // Signaling gateway relay carries ONLY encrypted SecureEnvelope wrapper
+        if (
+          signalingClient &&
+          signalingState.value === SignalingState.CONNECTED
+        ) {
+          signalingClient.sendChatMessage(recipientFingerprint, wrappedStr);
+        }
+
+        // Air-Gapped Wi-Fi Direct / BLE carry ONLY encrypted SecureEnvelope wrapper
+        if (nativeService.isAndroid && isAirGappedMeshActive.value) {
+          nativeService.sendWifiDirectMessage(wrappedStr).catch((err) => {
+            networkLogger.debug("Wi-Fi Direct send failed", err);
+          });
+          const blePeer = Object.values(blePeers.value).find(
+            (p) =>
+              p.deviceAddress === recipientFingerprint ||
+              (p.fingerprintHash &&
+                recipientFingerprint.startsWith(p.fingerprintHash)),
+          );
+          if (blePeer) {
+            nativeService
+              .sendBleMessage(blePeer.deviceAddress, wrappedStr)
+              .catch((err) => networkLogger.debug("BLE send failed", err));
+          }
+        }
+
+        // Only queue encrypted DTN envelope if no delivery ACK arrives within timeout
+        scheduleDtnFallback(
+          messageId,
+          localFingerprint,
+          recipientFingerprint,
+          wrappedStr,
+        );
+      })
+      .catch((err) => {
+        networkLogger.error("Failed encrypting outgoing chat message", err);
+      });
+
     return storedMsg;
   }
 
@@ -1008,38 +1298,61 @@ export const useNetworkStore = defineStore("network", () => {
       await gatewaySwarmAdapter.broadcast(topicHex, bytes);
     }
 
-    // 2. Parallel direct fan-out over WebRTC, LAN TCP & Signaling for online group members
+    // 2. Parallel direct fan-out of per-recipient encrypted SecureEnvelopes over WebRTC, LAN TCP, Signaling & BLE
+    const sm = ensureSessionManager();
     for (const memberFp of memberFingerprints) {
       if (!memberFp || memberFp === localFingerprint) continue;
-      if (peerTransport) {
-        peerTransport.sendData(memberFp, "cm-messages", bytes);
-      }
-      const lp = lanPeers.value[memberFp];
-      if (lp?.ip && lp.port > 0) {
-        void nativeService.sendLanDirect(lp.ip, lp.port, jsonStr);
-      }
-      if (
-        signalingClient &&
-        signalingState.value === SignalingState.CONNECTED
-      ) {
-        signalingClient.sendChatMessage(memberFp, payload);
-      }
-      if (nativeService.isAndroid && isAirGappedMeshActive.value) {
-        const bp = Object.values(blePeers.value).find(
-          (p) =>
-            p.deviceAddress === memberFp ||
-            (p.fingerprintHash && memberFp.startsWith(p.fingerprintHash)),
+      if (!sm || !sm.getPeerKeys(memberFp)) {
+        networkLogger.warn(
+          `Skipped group fan-out to ${memberFp}: peer public keys unavailable`,
         );
-        if (bp) {
-          void nativeService
-            .sendBleMessage(bp.deviceAddress, jsonStr)
-            .catch(() => {});
-        }
+        continue;
       }
-    }
-
-    if (nativeService.isAndroid && isAirGappedMeshActive.value) {
-      nativeService.sendWifiDirectMessage(jsonStr).catch(() => {});
+      try {
+        const { cborBytes } = await sm.encryptJson({
+          id: `${messageId}_${memberFp.slice(0, 8)}`,
+          recipientFingerprint: memberFp,
+          kind: "group",
+          payload,
+          ts: timestamp,
+        });
+        const wrapped = wrapSecureEnvelopeBase64(cborBytes);
+        if (peerTransport) {
+          peerTransport.sendData(memberFp, "cm-messages", cborBytes);
+        }
+        const lp = lanPeers.value[memberFp];
+        if (lp?.ip && lp.port > 0) {
+          void nativeService.sendLanDirect(lp.ip, lp.port, wrapped);
+        }
+        if (
+          signalingClient &&
+          signalingState.value === SignalingState.CONNECTED
+        ) {
+          signalingClient.sendChatMessage(memberFp, wrapped);
+        }
+        if (nativeService.isAndroid && isAirGappedMeshActive.value) {
+          const bp = Object.values(blePeers.value).find(
+            (p) =>
+              p.deviceAddress === memberFp ||
+              (p.fingerprintHash && memberFp.startsWith(p.fingerprintHash)),
+          );
+          if (bp) {
+            void nativeService
+              .sendBleMessage(bp.deviceAddress, wrapped)
+              .catch((err) =>
+                networkLogger.debug("BLE group send failed", err),
+              );
+          }
+          nativeService.sendWifiDirectMessage(wrapped).catch((err) => {
+            networkLogger.debug("Wi-Fi Direct group send failed", err);
+          });
+        }
+      } catch (err) {
+        networkLogger.warn(
+          `Failed encrypting group fan-out to ${memberFp}`,
+          err,
+        );
+      }
     }
 
     const storedMsg: StoredMessage = {
@@ -1332,15 +1645,37 @@ export const useNetworkStore = defineStore("network", () => {
       conversationId,
       timestamp: Date.now(),
     };
-    if (signalingClient && signalingState.value === SignalingState.CONNECTED) {
-      signalingClient.sendChatAck(targetFingerprint, payload);
-    }
-    if (peerTransport) {
-      const ackBytes = new TextEncoder().encode(
-        JSON.stringify({ type: "chat_ack", ...payload }),
+    const sm = ensureSessionManager();
+    if (!sm || !sm.getPeerKeys(targetFingerprint)) {
+      networkLogger.warn(
+        `Skipped unsigned delivery ACK to ${targetFingerprint}: peer keys unavailable`,
       );
-      peerTransport.sendData(targetFingerprint, "cm-control", ackBytes);
+      return;
     }
+    void sm
+      .encryptJson({
+        recipientFingerprint: targetFingerprint,
+        kind: "ack",
+        payload,
+      })
+      .then(({ cborBytes }) => {
+        const wrapped = wrapSecureEnvelopeBase64(cborBytes);
+        if (
+          signalingClient &&
+          signalingState.value === SignalingState.CONNECTED
+        ) {
+          signalingClient.sendChatAck(targetFingerprint, wrapped);
+        }
+        if (peerTransport) {
+          const ackBytes = new TextEncoder().encode(
+            JSON.stringify({ type: "chat_ack", envelope: wrapped }),
+          );
+          peerTransport.sendData(targetFingerprint, "cm-control", ackBytes);
+        }
+      })
+      .catch((err) => {
+        networkLogger.warn("Failed encrypting delivery ACK", err);
+      });
   }
 
   function sendReadReceipt(peerFingerprint: string, conversationId: string) {
@@ -1362,12 +1697,7 @@ export const useNetworkStore = defineStore("network", () => {
   }
 
   function handleIncomingMeshPayload(rawText: string, fallbackSender: string) {
-    try {
-      const msg = JSON.parse(rawText) as Record<string, unknown>;
-      ingestIncomingChatPayload(msg, fallbackSender);
-    } catch {
-      // Ignore unparseable raw frame
-    }
+    void decryptAndProcessEnvelope(rawText, fallbackSender, "mesh:inbound");
   }
 
   async function startAirGappedMesh(
@@ -1466,6 +1796,8 @@ export const useNetworkStore = defineStore("network", () => {
     swarmPeers,
     gatewayPeerFingerprint,
     autobaseGroupKeys,
+    cryptoDropMetrics,
+    clearCryptoSession,
     setOnline,
     setSignalingState,
     setPeerState,
