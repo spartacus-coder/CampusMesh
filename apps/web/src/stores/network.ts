@@ -270,7 +270,59 @@ export const useNetworkStore = defineStore("network", () => {
           );
         }
       } else if (result.kind === "call") {
-        handleIncomingCallSignalFrame(result.senderFingerprint, payload);
+        // Handle wrapped WebRTC offer/answer/candidate signaling frames
+        if (
+          payload.rtcSignalType === "offer" &&
+          payload.data &&
+          peerTransport
+        ) {
+          void peerTransport
+            .handleOffer(
+              result.senderFingerprint,
+              payload.data as RTCSessionDescriptionInit,
+            )
+            .then((answer) => {
+              void sendEncryptedRtcSignal(
+                result.senderFingerprint,
+                "answer",
+                answer,
+              );
+            })
+            .catch((err) => {
+              networkLogger.warn("Failed handling verified WebRTC offer", err);
+            });
+        } else if (
+          payload.rtcSignalType === "answer" &&
+          payload.data &&
+          peerTransport
+        ) {
+          void peerTransport
+            .handleAnswer(
+              result.senderFingerprint,
+              payload.data as RTCSessionDescriptionInit,
+            )
+            .catch((err) => {
+              networkLogger.warn("Failed handling verified WebRTC answer", err);
+            });
+        } else if (
+          payload.rtcSignalType === "candidate" &&
+          payload.data &&
+          peerTransport
+        ) {
+          void peerTransport
+            .addIceCandidate(
+              result.senderFingerprint,
+              payload.data as RTCIceCandidateInit,
+            )
+            .catch((err) => {
+              networkLogger.debug(
+                "Failed applying verified ICE candidate",
+                err,
+              );
+            });
+        } else {
+          handleIncomingCallSignalFrame(result.senderFingerprint, payload);
+        }
       }
       return true;
     } catch (err) {
@@ -297,6 +349,43 @@ export const useNetworkStore = defineStore("network", () => {
         });
     }, DTN_FALLBACK_TIMEOUT_MS);
     pendingDtnTimers.set(messageId, timer);
+  }
+
+  async function sendEncryptedRtcSignal(
+    targetFp: string,
+    rtcSignalType: "offer" | "answer" | "candidate",
+    data: RTCSessionDescriptionInit | RTCIceCandidateInit,
+  ): Promise<boolean> {
+    if (!signalingClient || signalingState.value !== SignalingState.CONNECTED) {
+      return false;
+    }
+    const sm = ensureSessionManager();
+    if (!sm || !sm.getPeerKeys(targetFp)) {
+      networkLogger.warn(
+        `Refusing to send unsigned WebRTC ${rtcSignalType} to ${targetFp}: peer identity keys unknown`,
+      );
+      return false;
+    }
+    try {
+      const { cborBytes } = await sm.encryptJson({
+        recipientFingerprint: targetFp,
+        kind: "call",
+        payload: { rtcSignalType, data },
+        forceSealedBox: true,
+      });
+      const wrapped = wrapSecureEnvelopeBase64(cborBytes);
+      if (rtcSignalType === "offer") {
+        signalingClient.sendOffer(targetFp, wrapped);
+      } else if (rtcSignalType === "answer") {
+        signalingClient.sendAnswer(targetFp, wrapped);
+      } else {
+        signalingClient.sendCandidate(targetFp, wrapped);
+      }
+      return true;
+    } catch (err) {
+      networkLogger.warn(`Failed encrypting WebRTC ${rtcSignalType}`, err);
+      return false;
+    }
   }
 
   function attachSignalingAuthSigner() {
@@ -684,7 +773,7 @@ export const useNetworkStore = defineStore("network", () => {
           signalingClient &&
           signalingState.value === SignalingState.CONNECTED
         ) {
-          signalingClient.sendCandidate(peerFp, candidate);
+          void sendEncryptedRtcSignal(peerFp, "candidate", candidate);
         }
       };
       peerTransport.onDataMessage = (peerFp, channel, data) => {
@@ -835,7 +924,7 @@ export const useNetworkStore = defineStore("network", () => {
       signalingClient.onPeerJoined = async (peerFp) => {
         if (peerTransport) {
           const offer = await peerTransport.createOffer(peerFp);
-          signalingClient?.sendOffer(peerFp, offer);
+          await sendEncryptedRtcSignal(peerFp, "offer", offer);
         }
       };
 
@@ -843,7 +932,7 @@ export const useNetworkStore = defineStore("network", () => {
         for (const peerFp of peers) {
           if (peerTransport) {
             const offer = await peerTransport.createOffer(peerFp);
-            signalingClient?.sendOffer(peerFp, offer);
+            await sendEncryptedRtcSignal(peerFp, "offer", offer);
           }
         }
       };
@@ -887,23 +976,24 @@ export const useNetworkStore = defineStore("network", () => {
         });
       };
 
-      signalingClient.onOffer = async (senderFp, offer) => {
-        if (peerTransport) {
-          const answer = await peerTransport.handleOffer(senderFp, offer);
-          signalingClient?.sendAnswer(senderFp, answer);
-        }
+      signalingClient.onOffer = (senderFp, offer) => {
+        void decryptAndProcessEnvelope(offer, senderFp, "signaling:rtc_offer");
       };
 
-      signalingClient.onAnswer = async (senderFp, answer) => {
-        if (peerTransport) {
-          await peerTransport.handleAnswer(senderFp, answer);
-        }
+      signalingClient.onAnswer = (senderFp, answer) => {
+        void decryptAndProcessEnvelope(
+          answer,
+          senderFp,
+          "signaling:rtc_answer",
+        );
       };
 
-      signalingClient.onCandidate = async (senderFp, candidate) => {
-        if (peerTransport) {
-          await peerTransport.addIceCandidate(senderFp, candidate);
-        }
+      signalingClient.onCandidate = (senderFp, candidate) => {
+        void decryptAndProcessEnvelope(
+          candidate,
+          senderFp,
+          "signaling:rtc_candidate",
+        );
       };
 
       // Wire WebRTC Voice & Video Call Signaling Engine (encrypted + signed SecureEnvelope)

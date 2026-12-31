@@ -52,18 +52,9 @@ export class SignalingClient {
   private pingInterval: ReturnType<typeof setInterval> | null = null;
   private authSigner: SignalingAuthSigner | undefined;
 
-  public onOffer?: (
-    senderFingerprint: string,
-    offer: RTCSessionDescriptionInit,
-  ) => void;
-  public onAnswer?: (
-    senderFingerprint: string,
-    answer: RTCSessionDescriptionInit,
-  ) => void;
-  public onCandidate?: (
-    senderFingerprint: string,
-    candidate: RTCIceCandidateInit,
-  ) => void;
+  public onOffer?: (senderFingerprint: string, offer: unknown) => void;
+  public onAnswer?: (senderFingerprint: string, answer: unknown) => void;
+  public onCandidate?: (senderFingerprint: string, candidate: unknown) => void;
   public onPeerJoined?: (peerFingerprint: string) => void;
   public onPeerLeft?: (peerFingerprint: string) => void;
   public onRoomPeers?: (peers: string[]) => void;
@@ -368,10 +359,7 @@ export class SignalingClient {
     }
   }
 
-  public sendOffer(
-    targetFingerprint: string,
-    offer: RTCSessionDescriptionInit,
-  ) {
+  public sendOffer(targetFingerprint: string, offer: unknown) {
     if (!this.localFingerprint || !this.roomId) return;
     this.sendFrame({
       type: "offer",
@@ -382,10 +370,7 @@ export class SignalingClient {
     });
   }
 
-  public sendAnswer(
-    targetFingerprint: string,
-    answer: RTCSessionDescriptionInit,
-  ) {
+  public sendAnswer(targetFingerprint: string, answer: unknown) {
     if (!this.localFingerprint || !this.roomId) return;
     this.sendFrame({
       type: "answer",
@@ -396,10 +381,7 @@ export class SignalingClient {
     });
   }
 
-  public sendCandidate(
-    targetFingerprint: string,
-    candidate: RTCIceCandidateInit,
-  ) {
+  public sendCandidate(targetFingerprint: string, candidate: unknown) {
     if (!this.localFingerprint || !this.roomId) return;
     this.sendFrame({
       type: "candidate",

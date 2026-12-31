@@ -217,4 +217,65 @@ describe("@campusmesh/messaging SessionManager (Real E2EE Wiring)", () => {
     ).toBeNull();
     expect(bob.getMetrics().invalidFormat).toBe(1);
   });
+
+  it("should wrap WebRTC offer/answer/candidate signaling in signed SecureEnvelope and reject tampered SDP", async () => {
+    const rtcFrames = [
+      {
+        rtcSignalType: "offer" as const,
+        data: {
+          type: "offer",
+          sdp: "v=0\r\na=fingerprint:sha-256 11:22:33\r\n",
+        },
+      },
+      {
+        rtcSignalType: "answer" as const,
+        data: {
+          type: "answer",
+          sdp: "v=0\r\na=fingerprint:sha-256 44:55:66\r\n",
+        },
+      },
+      {
+        rtcSignalType: "candidate" as const,
+        data: {
+          candidate: "candidate:1 1 UDP 2122252543 10.0.0.5 50000 typ host",
+        },
+      },
+    ];
+
+    for (const frame of rtcFrames) {
+      const wrapped = await alice.encryptJson({
+        recipientFingerprint: bobId.fp,
+        kind: "call",
+        payload: frame,
+        forceSealedBox: true,
+      });
+
+      // No SDP/ICE plaintext in wire bytes
+      const wireLatin1 = new TextDecoder("latin1").decode(wrapped.cborBytes);
+      expect(wireLatin1).not.toContain("11:22:33");
+      expect(wireLatin1).not.toContain("44:55:66");
+      expect(wireLatin1).not.toContain("10.0.0.5");
+
+      // Valid unwrap succeeds
+      const opened = await bob.decryptEnvelopeBytes(
+        wrapped.cborBytes,
+        aliceId.fp,
+      );
+      expect(opened).not.toBeNull();
+      expect(JSON.parse(new TextDecoder().decode(opened!.plaintext))).toEqual(
+        frame,
+      );
+
+      // Tampering with ciphertext fails signature verification
+      const env = decodeSecureEnvelopeCbor(wrapped.cborBytes);
+      const bad = new Uint8Array(env.ciphertext);
+      bad[0] = (bad[0] ?? 0) ^ 0xff;
+      const tampered = encodeSecureEnvelopeCbor({
+        ...env,
+        id: `${env.id}_tampered`,
+        ciphertext: bad,
+      });
+      expect(await bob.decryptEnvelopeBytes(tampered, aliceId.fp)).toBeNull();
+    }
+  });
 });
