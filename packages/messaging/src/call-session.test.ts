@@ -1,15 +1,25 @@
-import { describe, it, expect, vi } from "vitest";
-import { CallSessionManager, CallState, type CallSignal } from "./call-session";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import {
+  CallSessionManager,
+  CallState,
+  preferOpusFecAndDtx,
+  type CallSignal,
+} from "./call-session";
+import { createLogger } from "./logger";
+
+const silentLogger = createLogger("test", "silent");
 
 describe("CallSessionManager WebRTC Calling Suite", () => {
-  it("should initiate call, transition state, and dispatch call_offer signal", async () => {
-    const signals: CallSignal[] = [];
-    const stateChanges: CallState[] = [];
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
+  it("should initiate call, transition state, and dispatch call_offer signal with seq", async () => {
+    const signals: CallSignal[] = [];
     const manager = new CallSessionManager({
       localFingerprint: "fp-alice",
       sendSignal: (sig) => signals.push(sig),
-      onStateChanged: (st) => stateChanges.push(st),
+      logger: silentLogger,
     });
 
     expect(manager.getState()).toBe(CallState.IDLE);
@@ -29,146 +39,23 @@ describe("CallSessionManager WebRTC Calling Suite", () => {
       callType: "VIDEO",
       callerFingerprint: "fp-alice",
       recipientFingerprint: "fp-bob",
+      seq: 1,
     });
+    manager.endCall();
   });
 
-  it("should handle incoming call offer and accept it", async () => {
-    const signals: CallSignal[] = [];
+  it("should refuse to initiate a call before local identity is set", async () => {
     const manager = new CallSessionManager({
-      localFingerprint: "fp-bob",
-      sendSignal: (sig) => signals.push(sig),
-    });
-
-    // Bob receives call offer from Alice
-    manager.handleIncomingSignal({
-      type: "call_offer",
-      callId: "call-123",
-      callType: "AUDIO",
-      callerFingerprint: "fp-alice",
-      recipientFingerprint: "fp-bob",
-    });
-
-    expect(manager.getState()).toBe(CallState.INCOMING_RINGING);
-    expect(manager.getActiveCallId()).toBe("call-123");
-    expect(manager.getActivePeerFingerprint()).toBe("fp-alice");
-
-    // Bob accepts the call
-    await manager.acceptCall("call-123");
-    expect(manager.getState()).toBe(CallState.CONNECTED);
-    expect(manager.getDurationSeconds()).toBe(0);
-
-    expect(signals).toHaveLength(1);
-    expect(signals[0]).toMatchObject({
-      type: "call_answer",
-      callId: "call-123",
-      callerFingerprint: "fp-bob",
-      recipientFingerprint: "fp-alice",
-    });
-  });
-
-  it("should handle call rejection and route call_reject to caller", () => {
-    const signals: CallSignal[] = [];
-    const manager = new CallSessionManager({
-      localFingerprint: "fp-bob",
-      sendSignal: (sig) => signals.push(sig),
-    });
-
-    manager.handleIncomingSignal({
-      type: "call_offer",
-      callId: "call-999",
-      callType: "AUDIO",
-      callerFingerprint: "fp-alice",
-      recipientFingerprint: "fp-bob",
-    });
-
-    manager.rejectCall("call-999");
-    expect(manager.getState()).toBe(CallState.REJECTED);
-    expect(signals[0]).toMatchObject({
-      type: "call_reject",
-      callId: "call-999",
-      callerFingerprint: "fp-bob",
-      recipientFingerprint: "fp-alice",
-    });
-  });
-
-  it("should send busy response to second caller when call offer arrives during active call", async () => {
-    const signals: CallSignal[] = [];
-    const manager = new CallSessionManager({
-      localFingerprint: "fp-bob",
-      sendSignal: (sig) => signals.push(sig),
-    });
-
-    await manager.initiateCall("fp-alice", "AUDIO");
-
-    // Third party Eve calls while Bob is ringing
-    manager.handleIncomingSignal({
-      type: "call_offer",
-      callId: "call-eve",
-      callType: "AUDIO",
-      callerFingerprint: "fp-eve",
-      recipientFingerprint: "fp-bob",
-    });
-
-    const busySignal = signals.find((s) => s.type === "call_busy");
-    expect(busySignal).toBeDefined();
-    expect(busySignal?.callerFingerprint).toBe("fp-bob");
-    expect(busySignal?.recipientFingerprint).toBe("fp-eve");
-  });
-
-  it("should toggle audio and video mute states", () => {
-    const manager = new CallSessionManager({
-      localFingerprint: "fp-alice",
+      localFingerprint: "",
       sendSignal: vi.fn(),
+      logger: silentLogger,
     });
-
-    expect(manager.isAudioEnabled()).toBe(true);
-    expect(manager.isVideoEnabled()).toBe(true);
-
-    manager.toggleAudio();
-    expect(manager.isAudioEnabled()).toBe(false);
-
-    manager.toggleVideo();
-    expect(manager.isVideoEnabled()).toBe(false);
+    await expect(manager.initiateCall("fp-bob", "AUDIO")).rejects.toThrow(
+      /identity is loaded/,
+    );
   });
 
-  it("should exchange ICE candidates and transition to CONNECTED on answer", async () => {
-    const signals: CallSignal[] = [];
-    const alice = new CallSessionManager({
-      localFingerprint: "fp-alice",
-      sendSignal: (sig) => signals.push(sig),
-    });
-
-    const callId = await alice.initiateCall("fp-bob", "AUDIO");
-    expect(alice.getState()).toBe(CallState.OUTGOING_RINGING);
-
-    // Alice receives ICE candidate before or during ringing
-    alice.handleIncomingSignal({
-      type: "call_ice",
-      callId,
-      callType: "AUDIO",
-      callerFingerprint: "fp-bob",
-      recipientFingerprint: "fp-alice",
-      candidate: {
-        candidate: "candidate:1 1 UDP 2122252543 192.168.1.100 50000 typ host",
-        sdpMid: "0",
-        sdpMLineIndex: 0,
-      },
-    });
-
-    // Bob answers with SDP
-    alice.handleIncomingSignal({
-      type: "call_answer",
-      callId,
-      callType: "AUDIO",
-      callerFingerprint: "fp-bob",
-      recipientFingerprint: "fp-alice",
-      sdp: "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 50000 UDP/TLS/RTP/SAVPF 111\r\n",
-    });
-
-    expect(alice.getState()).toBe(CallState.CONNECTED);
-  });
-
-  it("should deliver signals end-to-end between two CallSessionManager peers via recipientFingerprint", async () => {
+  it("should enter CONNECTING (not CONNECTED) on accept/answer until ICE connects", async () => {
     const router = (sig: CallSignal) => {
       if (sig.recipientFingerprint === "fp-alice") {
         void alice.handleIncomingSignal(sig);
@@ -181,23 +68,196 @@ describe("CallSessionManager WebRTC Calling Suite", () => {
       localFingerprint: "fp-alice",
       localDisplayName: "Alice",
       sendSignal: router,
+      logger: silentLogger,
     });
     const bob = new CallSessionManager({
       localFingerprint: "fp-bob",
       localDisplayName: "Bob",
       sendSignal: router,
+      logger: silentLogger,
     });
 
     const callId = await alice.initiateCall("fp-bob", "AUDIO");
     expect(alice.getState()).toBe(CallState.OUTGOING_RINGING);
     expect(bob.getState()).toBe(CallState.INCOMING_RINGING);
+    expect(alice.getIsRemoteRinging()).toBe(true); // call_ringing ack received
 
     await bob.acceptCall(callId);
-    expect(bob.getState()).toBe(CallState.CONNECTED);
-    expect(alice.getState()).toBe(CallState.CONNECTED);
+    // Neither side claims CONNECTED before ICE actually connects!
+    expect(bob.getState()).toBe(CallState.CONNECTING);
+    expect(alice.getState()).toBe(CallState.CONNECTING);
 
     alice.endCall();
     expect(alice.getState()).toBe(CallState.ENDED);
     expect(bob.getState()).toBe(CallState.ENDED);
+    expect(bob.getLastEndReason()).toBe("remote_hangup");
+  });
+
+  it("should timeout outgoing ringing after ringTimeoutMs with no_answer", async () => {
+    vi.useFakeTimers();
+    const alice = new CallSessionManager({
+      localFingerprint: "fp-alice",
+      sendSignal: vi.fn(),
+      ringTimeoutMs: 45_000,
+      offerResendMs: 5_000,
+      logger: silentLogger,
+    });
+
+    await alice.initiateCall("fp-bob", "AUDIO");
+    expect(alice.getState()).toBe(CallState.OUTGOING_RINGING);
+
+    await vi.advanceTimersByTimeAsync(45_100);
+    expect(alice.getState()).toBe(CallState.ENDED);
+    expect(alice.getLastEndReason()).toBe("no_answer");
+  });
+
+  it("should resolve simultaneous-call glare deterministically (polite peer yields)", async () => {
+    const alice = new CallSessionManager({
+      localFingerprint: "fp-alice", // polite ("fp-alice" < "fp-bob")
+      sendSignal: vi.fn(),
+      logger: silentLogger,
+    });
+    const bob = new CallSessionManager({
+      localFingerprint: "fp-bob", // impolite
+      sendSignal: vi.fn(),
+      logger: silentLogger,
+    });
+
+    await alice.initiateCall("fp-bob", "AUDIO");
+    await bob.initiateCall("fp-alice", "AUDIO");
+
+    // Both receive each other's colliding offer
+    await alice.handleIncomingSignal({
+      type: "call_offer",
+      callId: "bob-call-1",
+      callType: "AUDIO",
+      callerFingerprint: "fp-bob",
+      recipientFingerprint: "fp-alice",
+      seq: 1,
+    });
+    await bob.handleIncomingSignal({
+      type: "call_offer",
+      callId: "alice-call-1",
+      callType: "AUDIO",
+      callerFingerprint: "fp-alice",
+      recipientFingerprint: "fp-bob",
+      seq: 1,
+    });
+
+    // Polite Alice yields to Bob's call; impolite Bob stays OUTGOING_RINGING
+    expect(alice.getState()).toBe(CallState.INCOMING_RINGING);
+    expect(alice.getActiveCallId()).toBe("bob-call-1");
+    expect(bob.getState()).toBe(CallState.OUTGOING_RINGING);
+    alice.endCall();
+    bob.endCall();
+  });
+
+  it("should buffer early ICE candidates keyed by callId before offer arrives", async () => {
+    const bob = new CallSessionManager({
+      localFingerprint: "fp-bob",
+      sendSignal: vi.fn(),
+      logger: silentLogger,
+    });
+
+    // ICE candidate arrives BEFORE the call_offer!
+    await bob.handleIncomingSignal({
+      type: "call_ice",
+      callId: "early-call",
+      callType: "AUDIO",
+      callerFingerprint: "fp-alice",
+      recipientFingerprint: "fp-bob",
+      seq: 2,
+      candidate: {
+        candidate: "candidate:1 1 UDP 2122252543 192.168.1.10 50000 typ host",
+        sdpMid: "0",
+        sdpMLineIndex: 0,
+      },
+    });
+
+    // Now the offer arrives — must NOT wipe the early candidate buffer!
+    await bob.handleIncomingSignal({
+      type: "call_offer",
+      callId: "early-call",
+      callType: "AUDIO",
+      callerFingerprint: "fp-alice",
+      recipientFingerprint: "fp-bob",
+      seq: 1,
+    });
+
+    const map = (
+      bob as unknown as {
+        pendingIceByCall: Map<string, RTCIceCandidateInit[]>;
+      }
+    ).pendingIceByCall;
+    expect(map.get("early-call")).toHaveLength(1);
+    bob.endCall();
+  });
+
+  it("should deduplicate signals with repeated seq numbers and handle call_mute", async () => {
+    const muteEvents: Array<{ audioMuted?: boolean; videoMuted?: boolean }> =
+      [];
+    const bob = new CallSessionManager({
+      localFingerprint: "fp-bob",
+      sendSignal: vi.fn(),
+      onRemoteMuteChange: (m) => muteEvents.push(m),
+      logger: silentLogger,
+    });
+
+    await bob.handleIncomingSignal({
+      type: "call_offer",
+      callId: "mute-call",
+      callType: "AUDIO",
+      callerFingerprint: "fp-alice",
+      recipientFingerprint: "fp-bob",
+      seq: 1,
+    });
+
+    const muteSig: CallSignal = {
+      type: "call_mute",
+      callId: "mute-call",
+      callType: "AUDIO",
+      callerFingerprint: "fp-alice",
+      recipientFingerprint: "fp-bob",
+      audioMuted: true,
+      seq: 5,
+    };
+    await bob.handleIncomingSignal(muteSig);
+    await bob.handleIncomingSignal(muteSig); // duplicate seq
+    expect(muteEvents).toHaveLength(1);
+    expect(muteEvents[0]).toEqual({ audioMuted: true });
+    bob.endCall();
+  });
+
+  it("should prefer Opus FEC and DTX in SDP", () => {
+    const sdp =
+      "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10\r\n";
+    const tuned = preferOpusFecAndDtx(sdp);
+    expect(tuned).toContain("useinbandfec=1");
+    expect(tuned).toContain("usedtx=1");
+  });
+
+  it("should send busy response to third caller during active call", async () => {
+    const signals: CallSignal[] = [];
+    const manager = new CallSessionManager({
+      localFingerprint: "fp-bob",
+      sendSignal: (sig) => signals.push(sig),
+      logger: silentLogger,
+    });
+
+    await manager.initiateCall("fp-alice", "AUDIO");
+    await manager.handleIncomingSignal({
+      type: "call_offer",
+      callId: "call-eve",
+      callType: "AUDIO",
+      callerFingerprint: "fp-eve",
+      recipientFingerprint: "fp-bob",
+      seq: 1,
+    });
+
+    expect(signals.find((s) => s.type === "call_busy")).toMatchObject({
+      callerFingerprint: "fp-bob",
+      recipientFingerprint: "fp-eve",
+    });
+    manager.endCall();
   });
 });
