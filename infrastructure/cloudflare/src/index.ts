@@ -8,6 +8,8 @@ export const SIGNALING_LIMITS = {
   MAX_MESSAGE_BYTES: 65536, // 64 KB signaling & envelope frame
   MAILBOX_TTL_SECONDS: 86400, // 24 hours TTL for offline mailbox
   MAX_MAILBOX_MESSAGES_PER_ROOM: 100, // Hard ceiling to prevent DO SQLite quota exhaustion
+  AUTH_TIMEOUT_MS: 5000, // Close unauthenticated sockets after 5 seconds
+  AUTH_CLOCK_SKEW_MS: 300_000, // 5 minute clock skew tolerance on auth timestamp
 } as const;
 
 export interface MailboxRecord {
@@ -21,6 +23,10 @@ export interface MailboxRecord {
 
 export interface SignalingRoomMessage {
   type:
+    | "challenge"
+    | "auth"
+    | "auth_ok"
+    | "auth_error"
     | "offer"
     | "answer"
     | "candidate"
@@ -34,9 +40,11 @@ export interface SignalingRoomMessage {
     | "call_signal"
     | "mailbox_deposit"
     | "mailbox_fetch"
-    | "mailbox_deliver";
+    | "mailbox_deliver"
+    | "mailbox_ack";
   senderFingerprint: string;
   targetFingerprint?: string | undefined;
+  roomId?: string | undefined;
   data?: unknown;
   mailboxRecord?: MailboxRecord | undefined;
   mailboxMessages?: MailboxRecord[] | undefined;

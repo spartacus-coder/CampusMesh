@@ -15,12 +15,24 @@ export interface Env {
 export interface ClientAttachment {
   fingerprint: string;
   joinedAt: number;
+  authenticated: boolean;
+  roomId: string;
+  nonce?: string;
+}
+
+interface PendingAuth {
+  nonce: string;
+  roomId: string;
+  claimedFp: string;
+  createdAt: number;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 interface DurableObjectStateLike {
   acceptWebSocket?(ws: WebSocket, tags?: string[]): void;
   getWebSockets?(tag?: string): WebSocket[];
   getTags?(ws: WebSocket): string[];
+  setWebSocketAutoResponse?(pair: unknown): void;
   storage?: {
     get?<T>(key: string): Promise<T | undefined>;
     put?(key: string, value: unknown): Promise<void>;
@@ -31,8 +43,67 @@ interface DurableObjectStateLike {
   };
 }
 
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  if (!/^[0-9a-fA-F]*$/.test(hex) || hex.length % 2 !== 0) {
+    throw new Error("Invalid hex string");
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function generateNonceHex(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    bytes as unknown as ArrayBuffer,
+  );
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function verifyEd25519Challenge(
+  edPkBytes: Uint8Array,
+  sigBytes: Uint8Array,
+  messageBytes: Uint8Array,
+): Promise<boolean> {
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      edPkBytes as unknown as ArrayBuffer,
+      { name: "Ed25519" },
+      false,
+      ["verify"],
+    );
+    return await crypto.subtle.verify(
+      "Ed25519",
+      key,
+      sigBytes as unknown as ArrayBuffer,
+      messageBytes as unknown as ArrayBuffer,
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class RoomCoordinator {
   private sockets = new Map<string, WebSocket>();
+  private authenticatedFps = new Set<string>();
+  private pendingAuth = new Map<string, PendingAuth>();
   private mailbox = new Map<string, MailboxRecord>();
 
   constructor(
@@ -84,16 +155,12 @@ export class RoomCoordinator {
     if (url.pathname === "/deliver" || url.pathname === "/internal/deliver") {
       try {
         const msg = (await request.json()) as SignalingRoomMessage;
-        console.log(
-          `[DO deliver] Received deliver for ${msg.targetFingerprint}`,
-        );
         if (!msg.targetFingerprint) {
           return new Response("Missing targetFingerprint", { status: 400 });
         }
-        const targetSocket = this.getSocket(msg.targetFingerprint);
-        console.log(
-          `[DO deliver] targetSocket found? ${Boolean(targetSocket)} (active: ${this.getAllSockets().size})`,
-        );
+        const targetSocket = this.authenticatedFps.has(msg.targetFingerprint)
+          ? this.getSocket(msg.targetFingerprint)
+          : undefined;
         if (targetSocket) {
           targetSocket.send(JSON.stringify(msg));
           return new Response(JSON.stringify({ status: "delivered_live" }), {
@@ -132,11 +199,24 @@ export class RoomCoordinator {
       });
     }
 
+    const roomMatch = url.pathname.match(/^\/api\/room\/([^/]+)\/ws$/);
+    const roomId = roomMatch?.[1] ? decodeURIComponent(roomMatch[1]) : "";
     const fingerprint = url.searchParams.get("fp");
     if (!fingerprint || fingerprint.length < 16) {
       return new Response('Missing or invalid "fp" fingerprint parameter', {
         status: 400,
       });
+    }
+
+    // Fail-fast: reject non-owner trying to join a user_<fp> personal room
+    if (roomId.startsWith("user_") && roomId.slice(5) !== fingerprint) {
+      return new Response(
+        JSON.stringify({ error: "FORBIDDEN_ROOM_OWNERSHIP" }),
+        {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
     }
 
     const activeSockets = this.getAllSockets();
@@ -168,32 +248,40 @@ export class RoomCoordinator {
     // Cloudflare Hibernation support
     if (this.state?.acceptWebSocket) {
       this.state.acceptWebSocket(server, [fingerprint]);
-    } else {
-      if (server.accept) server.accept();
+    } else if (server.accept) {
+      server.accept();
     }
 
     this.sockets.set(fingerprint, server);
 
-    // Immediately inform the joining client of existing peers in the room
-    const existingPeers = Array.from(this.getAllSockets().keys()).filter(
-      (fp) => fp !== fingerprint,
-    );
-    if (existingPeers.length > 0) {
-      try {
-        server.send(
-          JSON.stringify({
-            type: "room_peers",
-            senderFingerprint: "server",
-            data: { peers: existingPeers },
-          }),
-        );
-      } catch {
-        // Ignore initial send failure
+    // Issue cryptographic Ed25519 challenge BEFORE accepting any frames or delivering mail
+    const nonce = generateNonceHex();
+    const authTimer = setTimeout(() => {
+      if (!this.authenticatedFps.has(fingerprint)) {
+        this.rejectAndClose(fingerprint, server, "AUTH_TIMEOUT");
       }
-    }
+    }, SIGNALING_LIMITS.AUTH_TIMEOUT_MS);
 
-    // Deliver any pending offline messages from mailbox immediately upon connect
-    await this.deliverPendingMailbox(fingerprint, server);
+    this.pendingAuth.set(fingerprint, {
+      nonce,
+      roomId,
+      claimedFp: fingerprint,
+      createdAt: Date.now(),
+      timer: authTimer,
+    });
+
+    try {
+      server.send(
+        JSON.stringify({
+          type: "challenge",
+          senderFingerprint: "server",
+          roomId,
+          data: { nonce, roomId },
+        }),
+      );
+    } catch {
+      this.rejectAndClose(fingerprint, server, "CHALLENGE_SEND_FAILED");
+    }
 
     // Schedule cleanup alarm (15 minutes from now)
     if (this.state?.storage?.setAlarm) {
@@ -208,6 +296,139 @@ export class RoomCoordinator {
       status: 101,
       webSocket: client,
     } as unknown as ResponseInit);
+  }
+
+  private rejectAndClose(
+    fingerprint: string,
+    ws: WebSocket,
+    errorCode: string,
+  ): void {
+    const pending = this.pendingAuth.get(fingerprint);
+    if (pending?.timer) clearTimeout(pending.timer);
+    this.pendingAuth.delete(fingerprint);
+    this.authenticatedFps.delete(fingerprint);
+    this.sockets.delete(fingerprint);
+    try {
+      if (ws.readyState === 1) {
+        ws.send(
+          JSON.stringify({
+            type: "auth_error",
+            senderFingerprint: "server",
+            data: { error: errorCode },
+          }),
+        );
+      }
+      ws.close?.(4401, errorCode);
+    } catch {
+      // Socket already closed
+    }
+  }
+
+  private async verifyAuthMessage(
+    senderFp: string,
+    msg: SignalingRoomMessage,
+    ws: WebSocket,
+  ): Promise<boolean> {
+    const pending = this.pendingAuth.get(senderFp);
+    if (!pending) {
+      this.rejectAndClose(senderFp, ws, "NO_PENDING_CHALLENGE");
+      return false;
+    }
+
+    if (Date.now() - pending.createdAt > SIGNALING_LIMITS.AUTH_TIMEOUT_MS) {
+      this.rejectAndClose(senderFp, ws, "AUTH_TIMEOUT");
+      return false;
+    }
+
+    const data = msg.data as
+      { edPk?: unknown; sig?: unknown; ts?: unknown } | undefined;
+    if (
+      !data ||
+      typeof data.edPk !== "string" ||
+      typeof data.sig !== "string" ||
+      typeof data.ts !== "number"
+    ) {
+      this.rejectAndClose(senderFp, ws, "INVALID_AUTH_PAYLOAD");
+      return false;
+    }
+
+    if (Math.abs(Date.now() - data.ts) > SIGNALING_LIMITS.AUTH_CLOCK_SKEW_MS) {
+      this.rejectAndClose(senderFp, ws, "AUTH_TIMESTAMP_SKEW");
+      return false;
+    }
+
+    let edPkBytes: Uint8Array;
+    let sigBytes: Uint8Array;
+    try {
+      edPkBytes = hexToBytes(data.edPk);
+      sigBytes = hexToBytes(data.sig);
+    } catch {
+      this.rejectAndClose(senderFp, ws, "INVALID_AUTH_ENCODING");
+      return false;
+    }
+
+    if (edPkBytes.byteLength !== 32 || sigBytes.byteLength !== 64) {
+      this.rejectAndClose(senderFp, ws, "INVALID_KEY_OR_SIG_LENGTH");
+      return false;
+    }
+
+    const derivedFp = await computeSha256Hex(edPkBytes);
+    if (derivedFp !== pending.claimedFp) {
+      this.rejectAndClose(senderFp, ws, "FINGERPRINT_MISMATCH");
+      return false;
+    }
+
+    if (
+      pending.roomId.startsWith("user_") &&
+      pending.roomId.slice(5) !== derivedFp
+    ) {
+      this.rejectAndClose(senderFp, ws, "FORBIDDEN_ROOM_OWNERSHIP");
+      return false;
+    }
+
+    const canonical = `${pending.nonce}|${pending.roomId}|${data.ts}`;
+    const valid = await verifyEd25519Challenge(
+      edPkBytes,
+      sigBytes,
+      new TextEncoder().encode(canonical),
+    );
+    if (!valid) {
+      this.rejectAndClose(senderFp, ws, "INVALID_AUTH_SIGNATURE");
+      return false;
+    }
+
+    if (pending.timer) clearTimeout(pending.timer);
+    this.pendingAuth.delete(senderFp);
+    this.authenticatedFps.add(senderFp);
+
+    // Send auth_ok
+    if (ws.readyState === 1) {
+      ws.send(
+        JSON.stringify({
+          type: "auth_ok",
+          senderFingerprint: "server",
+          roomId: pending.roomId,
+        }),
+      );
+    }
+
+    // Now inform the authenticated client of existing authenticated peers in the room
+    const existingPeers = Array.from(this.getAllSockets().keys()).filter(
+      (fp) => fp !== senderFp && this.authenticatedFps.has(fp),
+    );
+    if (existingPeers.length > 0 && ws.readyState === 1) {
+      ws.send(
+        JSON.stringify({
+          type: "room_peers",
+          senderFingerprint: "server",
+          data: { peers: existingPeers },
+        }),
+      );
+    }
+
+    // Deliver any pending offline messages from mailbox only AFTER auth succeeds
+    await this.deliverPendingMailbox(senderFp, ws);
+    return true;
   }
 
   // --- Cloudflare Hibernation Handlers ---
@@ -256,7 +477,7 @@ export class RoomCoordinator {
 
   private setupSocketListeners(ws: WebSocket, fingerprint: string) {
     ws.addEventListener("message", (event: MessageEvent) => {
-      this.handleMessage(fingerprint, event.data as string | ArrayBuffer);
+      void this.handleMessage(fingerprint, event.data as string | ArrayBuffer);
     });
 
     ws.addEventListener("close", () => {
@@ -266,6 +487,13 @@ export class RoomCoordinator {
     ws.addEventListener("error", () => {
       this.handleClose(fingerprint);
     });
+  }
+
+  /**
+   * Test helper / internal check for whether a fingerprint completed Ed25519 challenge-response.
+   */
+  public isAuthenticated(fingerprint: string): boolean {
+    return this.authenticatedFps.has(fingerprint);
   }
 
   public async handleMessage(senderFp: string, rawData: string | ArrayBuffer) {
@@ -282,14 +510,27 @@ export class RoomCoordinator {
     if (!validateSignalingMessage(parsed)) return;
 
     const msg: SignalingRoomMessage = parsed;
-    console.log(
-      `[DO handleMessage] From ${senderFp}, type: ${msg.type}, target: ${msg.targetFingerprint}`,
-    );
+    const senderSocket = this.getSocket(senderFp);
+
+    // Handle Ed25519 challenge-response authentication
+    if (msg.type === "auth") {
+      if (senderSocket) {
+        await this.verifyAuthMessage(senderFp, msg, senderSocket);
+      }
+      return;
+    }
+
+    // Drop ANY non-auth frame from an unauthenticated socket (except when there's a pending challenge)
+    if (!this.authenticatedFps.has(senderFp)) {
+      if (senderSocket && this.pendingAuth.has(senderFp)) {
+        this.rejectAndClose(senderFp, senderSocket, "AUTH_REQUIRED");
+      }
+      return;
+    }
 
     if (msg.type === "ping") {
-      const socket = this.getSocket(senderFp);
-      if (socket && socket.readyState === 1) {
-        socket.send(
+      if (senderSocket && senderSocket.readyState === 1) {
+        senderSocket.send(
           JSON.stringify({ type: "pong", senderFingerprint: "server" }),
         );
       }
@@ -302,7 +543,9 @@ export class RoomCoordinator {
       msg.type === "call_signal"
     ) {
       if (!msg.targetFingerprint) return;
-      const targetSocket = this.getSocket(msg.targetFingerprint);
+      const targetSocket = this.authenticatedFps.has(msg.targetFingerprint)
+        ? this.getSocket(msg.targetFingerprint)
+        : undefined;
       if (targetSocket) {
         targetSocket.send(
           JSON.stringify({
@@ -323,16 +566,17 @@ export class RoomCoordinator {
     }
 
     if (msg.type === "mailbox_fetch") {
-      const socket = this.getSocket(senderFp);
-      if (socket) {
-        await this.deliverPendingMailbox(senderFp, socket);
+      if (senderSocket) {
+        await this.deliverPendingMailbox(senderFp, senderSocket);
       }
       return;
     }
 
     // Direct relay or Inter-DO forwarding to target peer (offers, answers, candidates)
     if (msg.targetFingerprint) {
-      const targetSocket = this.getSocket(msg.targetFingerprint);
+      const targetSocket = this.authenticatedFps.has(msg.targetFingerprint)
+        ? this.getSocket(msg.targetFingerprint)
+        : undefined;
       if (targetSocket) {
         targetSocket.send(
           JSON.stringify({
@@ -346,10 +590,14 @@ export class RoomCoordinator {
       return;
     }
 
-    // Broadcast to all other peers in the room
+    // Broadcast to all other authenticated peers in the room
     const allSockets = this.getAllSockets();
     for (const [otherFp, socket] of allSockets.entries()) {
-      if (otherFp !== senderFp && socket.readyState === 1) {
+      if (
+        otherFp !== senderFp &&
+        this.authenticatedFps.has(otherFp) &&
+        socket.readyState === 1
+      ) {
         socket.send(
           JSON.stringify({
             ...msg,
@@ -361,12 +609,18 @@ export class RoomCoordinator {
   }
 
   public handleClose(fingerprint: string) {
+    const pending = this.pendingAuth.get(fingerprint);
+    if (pending?.timer) clearTimeout(pending.timer);
+    this.pendingAuth.delete(fingerprint);
+    const wasAuth = this.authenticatedFps.delete(fingerprint);
     this.sockets.delete(fingerprint);
 
-    // Broadcast peer departure
+    if (!wasAuth) return;
+
+    // Broadcast peer departure to authenticated peers
     const allSockets = this.getAllSockets();
-    for (const socket of allSockets.values()) {
-      if (socket.readyState === 1) {
+    for (const [otherFp, socket] of allSockets.entries()) {
+      if (this.authenticatedFps.has(otherFp) && socket.readyState === 1) {
         socket.send(
           JSON.stringify({
             type: "leave",
@@ -379,17 +633,13 @@ export class RoomCoordinator {
 
   private async forwardOrDeposit(senderFp: string, msg: SignalingRoomMessage) {
     if (!msg.targetFingerprint) return;
-    console.log(
-      `[DO] forwardOrDeposit from ${senderFp} to ${msg.targetFingerprint}`,
-    );
 
     if (this.env?.ROOM_COORDINATOR) {
       try {
         const targetRoom = `user_${msg.targetFingerprint}`;
-        console.log(`[DO] Looking up target room: ${targetRoom}`);
         const targetId = this.env.ROOM_COORDINATOR.idFromName(targetRoom);
         const targetStub = this.env.ROOM_COORDINATOR.get(targetId);
-        const resp = await targetStub.fetch(
+        await targetStub.fetch(
           new Request("http://internal/deliver", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -399,14 +649,10 @@ export class RoomCoordinator {
             }),
           }),
         );
-        const respText = await resp.text();
-        console.log(`[DO] Inter-DO response: ${resp.status} ${respText}`);
         return;
       } catch (err) {
         console.error(`[DO] Inter-DO fetch failed:`, err);
       }
-    } else {
-      console.warn(`[DO] this.env.ROOM_COORDINATOR is missing!`);
     }
 
     if (msg.type === "chat_message" || msg.type === "mailbox_deposit") {

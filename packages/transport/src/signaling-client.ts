@@ -2,6 +2,10 @@ import { SignalingState } from "@campusmesh/shared-types";
 
 export interface SignalingFrame {
   type:
+    | "challenge"
+    | "auth"
+    | "auth_ok"
+    | "auth_error"
     | "offer"
     | "answer"
     | "candidate"
@@ -16,6 +20,7 @@ export interface SignalingFrame {
     | "mailbox_deposit"
     | "mailbox_fetch"
     | "mailbox_deliver"
+    | "mailbox_ack"
     | "error";
   senderFingerprint: string;
   targetFingerprint?: string;
@@ -25,9 +30,15 @@ export interface SignalingFrame {
   mailboxMessages?: unknown[];
 }
 
+export interface SignalingAuthSigner {
+  ed25519PublicKeyHex: string;
+  signChallenge: (message: Uint8Array) => Promise<string> | string;
+}
+
 export interface SignalingClientOptions {
   serverUrl?: string; // e.g. wss://signaling.campusmesh.workers.dev
   maxReconnectAttempts?: number;
+  authSigner?: SignalingAuthSigner;
 }
 
 export class SignalingClient {
@@ -39,6 +50,7 @@ export class SignalingClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private isExplicitlyClosed = false;
   private pingInterval: ReturnType<typeof setInterval> | null = null;
+  private authSigner: SignalingAuthSigner | undefined;
 
   public onOffer?: (
     senderFingerprint: string,
@@ -59,9 +71,17 @@ export class SignalingClient {
   public onChatAck?: (senderFingerprint: string, data: unknown) => void;
   public onCallSignal?: (senderFingerprint: string, data: unknown) => void;
   public onMailboxMessages?: (messages: unknown[]) => void;
+  public onAuthenticated?: () => void;
+  public onAuthError?: (error: string) => void;
   public onStateChange?: (state: SignalingState) => void;
 
-  constructor(private options: SignalingClientOptions = {}) {}
+  constructor(private options: SignalingClientOptions = {}) {
+    this.authSigner = options.authSigner;
+  }
+
+  public setAuthSigner(signer: SignalingAuthSigner | undefined): void {
+    this.authSigner = signer;
+  }
 
   public getState(): SignalingState {
     return this.state;
@@ -114,16 +134,17 @@ export class SignalingClient {
 
     this.ws.onopen = () => {
       this.reconnectAttempts = 0;
-      this.setState(SignalingState.CONNECTED);
-      this.startHeartbeat();
-
-      // Announce join
-      if (this.roomId && this.localFingerprint) {
-        this.sendFrame({
-          type: "join",
-          senderFingerprint: this.localFingerprint,
-          roomId: this.roomId,
-        });
+      // Wait for auth_ok when authSigner is configured; otherwise announce join immediately
+      if (!this.authSigner) {
+        this.setState(SignalingState.CONNECTED);
+        this.startHeartbeat();
+        if (this.roomId && this.localFingerprint) {
+          this.sendFrame({
+            type: "join",
+            senderFingerprint: this.localFingerprint,
+            roomId: this.roomId,
+          });
+        }
       }
     };
 
@@ -168,6 +189,64 @@ export class SignalingClient {
     }
 
     switch (frame.type) {
+      case "challenge": {
+        const challenge = frame.data as
+          { nonce?: string; roomId?: string } | undefined;
+        if (
+          this.authSigner &&
+          challenge?.nonce &&
+          this.localFingerprint &&
+          this.roomId
+        ) {
+          const ts = Date.now();
+          const roomId = challenge.roomId || this.roomId;
+          const message = new TextEncoder().encode(
+            `${challenge.nonce}|${roomId}|${ts}`,
+          );
+          const signer = this.authSigner;
+          void Promise.resolve(signer.signChallenge(message))
+            .then((sigHex) => {
+              if (!this.localFingerprint) return;
+              this.sendFrame({
+                type: "auth",
+                senderFingerprint: this.localFingerprint,
+                roomId,
+                data: {
+                  edPk: signer.ed25519PublicKeyHex,
+                  sig: sigHex,
+                  ts,
+                },
+              });
+            })
+            .catch((err) => {
+              this.onAuthError?.(
+                err instanceof Error ? err.message : String(err),
+              );
+              this.setState(SignalingState.FAILED);
+            });
+        }
+        break;
+      }
+      case "auth_ok":
+        this.setState(SignalingState.CONNECTED);
+        this.startHeartbeat();
+        this.onAuthenticated?.();
+        if (this.roomId && this.localFingerprint) {
+          this.sendFrame({
+            type: "join",
+            senderFingerprint: this.localFingerprint,
+            roomId: this.roomId,
+          });
+        }
+        break;
+      case "auth_error": {
+        const errCode =
+          (frame.data as { error?: string } | undefined)?.error ||
+          "AUTH_FAILED";
+        this.onAuthError?.(errCode);
+        this.setState(SignalingState.FAILED);
+        break;
+      }
       case "offer":
         if (frame.data) {
           this.onOffer?.(
@@ -370,6 +449,16 @@ export class SignalingClient {
       type: "mailbox_fetch",
       senderFingerprint: this.localFingerprint,
       roomId: this.roomId,
+    });
+  }
+
+  public ackMailbox(ids: string[]) {
+    if (!this.localFingerprint || !this.roomId || ids.length === 0) return;
+    this.sendFrame({
+      type: "mailbox_ack",
+      senderFingerprint: this.localFingerprint,
+      roomId: this.roomId,
+      data: { ids },
     });
   }
 
