@@ -52,20 +52,20 @@ Browse all versioned artifacts on [**GitHub Releases**](https://github.com/spart
 
 ## Platform Capability Matrix
 
-| Capability                                                                           | Windows Desktop (`.exe` w/ `swarm-runtime`) | Android Native (`.apk`)               | Web Browser (PWA)                                   |
-| :----------------------------------------------------------------------------------- | :------------------------------------------ | :------------------------------------ | :-------------------------------------------------- |
-| **Double Ratchet E2EE Direct Chat & 50 MB File Transfer**                            | Yes                                         | Yes                                   | Yes                                                 |
-| **1-to-1 E2EE WebRTC Voice & Video Calls**                                           | Yes                                         | Yes                                   | Yes                                                 |
-| **Background Call Notifications & Synthesized Ringtone**                             | Yes                                         | Yes (Native Notification + Vibration) | Yes (Tab Title Flash + Web Audio + OS Notification) |
-| **Near-Ultrasound Acoustic Signaling (18.2–19.9 kHz Data-over-Sound)**               | **Yes (Web Audio M-FSK)**                   | **Yes (Web Audio M-FSK)**             | **Yes (Web Audio M-FSK)**                           |
-| **Epidemic Store-and-Forward DTN (Data Mules & 24h Envelopes)**                      | **Yes (SQLite & Hop Control)**              | **Yes (Dexie & Hop Control)**         | **Yes (IndexedDB & Hop Control)**                   |
-| **Cloudflare Durable Object Signaling + 24h Offline Mailbox**                        | Yes                                         | Yes                                   | Yes                                                 |
-| **Manual Air-Gapped Offer/Answer P2P Pairing**                                       | Yes                                         | Yes                                   | Yes                                                 |
-| **Local UDP Multicast Discovery (`239.255.255.250:7777`) & Direct LAN TCP (`7778`)** | Yes                                         | Yes                                   | No (Browser sandbox restriction)                    |
-| **Wi-Fi Direct (`Wi-Fi P2P`) & Bluetooth LE (`BLE Mesh`)**                           | No                                          | Yes                                   | No                                                  |
-| **Full Holepunch Sidecar (`Bare` + `Hyperswarm` + `HyperDHT` + `Autobase`)**         | **Yes (Native UTP + Noise)**                | Bridged via Desktop Hybrid Gateway    | Bridged via Desktop Hybrid Gateway                  |
-| **Direct WebRTC Mesh Groups (up to 8 peers)**                                        | Yes                                         | Yes                                   | Yes                                                 |
-| **Autobase Swarm Groups (up to 100 peers)**                                          | **Yes (Full multi-writer)**                 | **Yes (via Gateway / FAN-out)**       | **Yes (via Gateway / FAN-out)**                     |
+| Capability                                                                           | Windows Desktop (`.exe` w/ `swarm-runtime`)              | Android Native (`.apk`)               | Web Browser (PWA)                                   |
+| :----------------------------------------------------------------------------------- | :------------------------------------------------------- | :------------------------------------ | :-------------------------------------------------- |
+| **Double Ratchet E2EE Direct Chat & 50 MB File Transfer**                            | Yes                                                      | Yes                                   | Yes                                                 |
+| **1-to-1 E2EE WebRTC Voice & Video Calls**                                           | Yes                                                      | Yes                                   | Yes                                                 |
+| **Background Call Notifications & Synthesized Ringtone**                             | Yes                                                      | Yes (Native Notification + Vibration) | Yes (Tab Title Flash + Web Audio + OS Notification) |
+| **Near-Ultrasound Acoustic Signaling (18.2–19.9 kHz Data-over-Sound)**               | **Yes (Web Audio M-FSK)**                                | **Yes (Web Audio M-FSK)**             | **Yes (Web Audio M-FSK)**                           |
+| **Epidemic Store-and-Forward DTN (Data Mules & 24h Envelopes)**                      | **Yes (SQLite & Hop Control)**                           | **Yes (Dexie & Hop Control)**         | **Yes (IndexedDB & Hop Control)**                   |
+| **Cloudflare Durable Object Signaling + 24h Offline Mailbox**                        | Yes                                                      | Yes                                   | Yes                                                 |
+| **Manual Air-Gapped Offer/Answer P2P Pairing**                                       | Yes                                                      | Yes                                   | Yes                                                 |
+| **Local UDP Multicast Discovery (`239.255.255.250:7777`) & Direct LAN TCP (`7778`)** | Yes                                                      | Yes                                   | No (Browser sandbox restriction)                    |
+| **Wi-Fi Direct (`Wi-Fi P2P`) & Bluetooth LE (`BLE Mesh`)**                           | No                                                       | Yes                                   | No                                                  |
+| **Full Holepunch Sidecar (`Bare` + `Hyperswarm` + `HyperDHT` + `Autobase`)**         | **Yes (Native UTP + Noise)**                             | Bridged via Desktop Hybrid Gateway    | Bridged via Desktop Hybrid Gateway                  |
+| **Direct WebRTC Mesh Groups (up to 8 peers)**                                        | Yes (per-member fan-out)                                 | Yes (per-member fan-out)              | Yes (per-member fan-out)                            |
+| **Autobase Swarm Groups (up to 100 peers)**                                          | **Not yet E2EE** (shared log pending group key rotation) | **Not yet E2EE** (via Gateway)        | **Not yet E2EE** (via Gateway)                      |
 
 ---
 

@@ -445,10 +445,25 @@ async function handleStartVideoCall() {
                 {{ activeConversation.name }}
               </h2>
               <span
+                v-if="!activeConversation.isGroup"
                 class="inline-flex items-center gap-1 text-[11px] font-medium text-success bg-success/10 px-1.5 py-0.5 rounded"
               >
                 <Lock class="h-3 w-3" />
                 E2EE
+              </span>
+              <span
+                v-else-if="activeConversation.groupMode === 'autobase-swarm'"
+                class="inline-flex items-center gap-1 text-[11px] font-medium text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded"
+                title="Shared Autobase/swarm log payloads are not yet E2EE (pending per-group key rotation)."
+              >
+                Not yet E2EE
+              </span>
+              <span
+                v-else
+                class="inline-flex items-center gap-1 text-[11px] font-medium text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded"
+                title="Group messages use per-member encrypted fan-out when member keys are present; shared group keys are not yet E2EE."
+              >
+                Not yet E2EE
               </span>
             </div>
             <p class="text-xs text-textSecondary truncate">
