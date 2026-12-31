@@ -12,20 +12,23 @@ export interface Env {
   };
 }
 
+/**
+ * Persisted via WebSocket.serializeAttachment() so authentication state
+ * survives Cloudflare Durable Object hibernation restarts.
+ */
 export interface ClientAttachment {
-  fingerprint: string;
-  joinedAt: number;
-  authenticated: boolean;
+  connId: string;
+  fp: string;
   roomId: string;
-  nonce?: string;
+  authenticated: boolean;
+  nonce?: string | undefined;
+  createdAt: number;
 }
 
-interface PendingAuth {
-  nonce: string;
-  roomId: string;
-  claimedFp: string;
-  createdAt: number;
-  timer?: ReturnType<typeof setTimeout>;
+export interface WebSocketWithAttachment extends WebSocket {
+  accept?(): void;
+  serializeAttachment?(attachment: unknown): void;
+  deserializeAttachment?(): unknown;
 }
 
 export interface DurableObjectStorageLike {
@@ -68,6 +71,12 @@ function generateNonceHex(): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   return bytesToHex(bytes);
+}
+
+function generateConnId(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return `c_${bytesToHex(bytes)}`;
 }
 
 async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
@@ -114,16 +123,19 @@ export function makeMailboxKey(
 }
 
 export class RoomCoordinator {
-  private sockets = new Map<string, WebSocket>();
-  private authenticatedFps = new Set<string>();
-  private pendingAuth = new Map<string, PendingAuth>();
+  /** Strictly authenticated sockets keyed by verified fingerprint */
+  private sockets = new Map<string, WebSocketWithAttachment>();
+  /** Separate pending (unauthenticated) sockets keyed by unique connId */
+  private pendingSockets = new Map<
+    string,
+    { ws: WebSocketWithAttachment; attachment: ClientAttachment }
+  >();
   private rateLimits = new Map<string, { count: number; resetAt: number }>();
 
   constructor(
     public state: DurableObjectStateLike | null,
     public env: Env,
   ) {
-    // Enable zero-wake ping/pong auto-response on Cloudflare hibernation sockets
     if (this.state?.setWebSocketAutoResponse) {
       const PairCtor = (
         globalThis as unknown as {
@@ -135,6 +147,67 @@ export class RoomCoordinator {
       ).WebSocketRequestResponsePair;
       if (PairCtor) {
         this.state.setWebSocketAutoResponse(new PairCtor("ping", "pong"));
+      }
+    }
+    // Rebuild authenticated & pending socket tables on DO wake-from-hibernation
+    this.hydrateSocketsFromState();
+  }
+
+  private readAttachment(ws: WebSocketWithAttachment): ClientAttachment | null {
+    if (typeof ws.deserializeAttachment !== "function") return null;
+    try {
+      const raw =
+        ws.deserializeAttachment() as Partial<ClientAttachment> | null;
+      if (
+        raw &&
+        typeof raw.fp === "string" &&
+        typeof raw.connId === "string" &&
+        typeof raw.authenticated === "boolean" &&
+        typeof raw.createdAt === "number"
+      ) {
+        return {
+          connId: raw.connId,
+          fp: raw.fp,
+          roomId: typeof raw.roomId === "string" ? raw.roomId : "",
+          authenticated: raw.authenticated,
+          ...(typeof raw.nonce === "string" ? { nonce: raw.nonce } : {}),
+          createdAt: raw.createdAt,
+        };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  private writeAttachment(
+    ws: WebSocketWithAttachment,
+    attachment: ClientAttachment,
+  ): void {
+    if (typeof ws.serializeAttachment === "function") {
+      try {
+        ws.serializeAttachment(attachment);
+      } catch {
+        // Ignore if mock/socket doesn't support attachments
+      }
+    }
+  }
+
+  /**
+   * Rebuilds in-memory authenticated and pending maps from Durable Object hibernation state.
+   */
+  public hydrateSocketsFromState(): void {
+    if (!this.state?.getWebSockets) return;
+    for (const rawWs of this.state.getWebSockets()) {
+      const ws = rawWs as WebSocketWithAttachment;
+      if (ws.readyState !== 1) continue;
+      const att = this.readAttachment(ws);
+      if (!att) continue;
+      if (att.authenticated) {
+        this.sockets.set(att.fp, ws);
+        this.pendingSockets.delete(att.connId);
+      } else {
+        this.pendingSockets.set(att.connId, { ws, attachment: att });
       }
     }
   }
@@ -157,41 +230,30 @@ export class RoomCoordinator {
     return true;
   }
 
-  private getSocket(fingerprint: string): WebSocket | undefined {
-    let ws = this.sockets.get(fingerprint);
-    if ((!ws || ws.readyState !== 1) && this.state?.getWebSockets) {
-      const list = this.state.getWebSockets(fingerprint);
-      const first = list && list.length > 0 ? list[0] : undefined;
-      if (first && first.readyState === 1) {
-        ws = first;
-        this.sockets.set(fingerprint, ws);
-      }
-    }
+  /** Returns ONLY an authenticated socket for `fingerprint`. */
+  private getAuthenticatedSocket(
+    fingerprint: string,
+  ): WebSocketWithAttachment | undefined {
+    this.hydrateSocketsFromState();
+    const ws = this.sockets.get(fingerprint);
     return ws && ws.readyState === 1 ? ws : undefined;
   }
 
-  public getClientCount(): number {
-    return this.getAllSockets().size;
-  }
-
-  private getAllSockets(): Map<string, WebSocket> {
-    const result = new Map<string, WebSocket>();
+  private getAllAuthenticatedSockets(): Map<string, WebSocketWithAttachment> {
+    this.hydrateSocketsFromState();
+    const result = new Map<string, WebSocketWithAttachment>();
     for (const [fp, ws] of this.sockets.entries()) {
       if (ws.readyState === 1) result.set(fp, ws);
     }
-    if (this.state?.getWebSockets) {
-      for (const ws of this.state.getWebSockets()) {
-        if (ws.readyState === 1) {
-          const tags = this.state.getTags ? this.state.getTags(ws) : [];
-          const firstTag = tags && tags.length > 0 ? tags[0] : undefined;
-          if (firstTag) {
-            result.set(firstTag, ws);
-            this.sockets.set(firstTag, ws);
-          }
-        }
-      }
-    }
     return result;
+  }
+
+  public getClientCount(): number {
+    return this.getAllAuthenticatedSockets().size;
+  }
+
+  public isAuthenticated(fingerprint: string): boolean {
+    return Boolean(this.getAuthenticatedSocket(fingerprint));
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -204,9 +266,7 @@ export class RoomCoordinator {
         if (!msg.targetFingerprint) {
           return new Response("Missing targetFingerprint", { status: 400 });
         }
-        const targetSocket = this.authenticatedFps.has(msg.targetFingerprint)
-          ? this.getSocket(msg.targetFingerprint)
-          : undefined;
+        const targetSocket = this.getAuthenticatedSocket(msg.targetFingerprint);
         if (targetSocket) {
           targetSocket.send(JSON.stringify(msg));
           return new Response(JSON.stringify({ status: "delivered_live" }), {
@@ -269,7 +329,7 @@ export class RoomCoordinator {
       );
     }
 
-    const activeSockets = this.getAllSockets();
+    const activeSockets = this.getAllAuthenticatedSockets();
     if (
       activeSockets.size >= SIGNALING_LIMITS.MAX_CLIENTS_PER_ROOM &&
       !activeSockets.has(fingerprint)
@@ -286,35 +346,36 @@ export class RoomCoordinator {
       );
     }
 
-    type WSWithAccept = WebSocket & { accept?: () => void };
     const globalObj = globalThis as unknown as {
-      WebSocketPair: new () => [WebSocket, WSWithAccept];
+      WebSocketPair: new () => [
+        WebSocketWithAttachment,
+        WebSocketWithAttachment,
+      ];
     };
     const pair = new globalObj.WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
 
+    const connId = generateConnId();
+    const nonce = generateNonceHex();
+    const attachment: ClientAttachment = {
+      connId,
+      fp: fingerprint,
+      roomId,
+      authenticated: false,
+      nonce,
+      createdAt: Date.now(),
+    };
+
     if (this.state?.acceptWebSocket) {
-      this.state.acceptWebSocket(server, [fingerprint]);
+      this.state.acceptWebSocket(server, [`pending:${connId}`]);
     } else if (server.accept) {
       server.accept();
     }
+    this.writeAttachment(server, attachment);
 
-    this.sockets.set(fingerprint, server);
-
-    const nonce = generateNonceHex();
-    const authTimer = setTimeout(() => {
-      if (!this.authenticatedFps.has(fingerprint)) {
-        this.rejectAndClose(fingerprint, server, "AUTH_TIMEOUT");
-      }
-    }, SIGNALING_LIMITS.AUTH_TIMEOUT_MS);
-
-    this.pendingAuth.set(fingerprint, {
-      nonce,
-      roomId,
-      claimedFp: fingerprint,
-      createdAt: Date.now(),
-      timer: authTimer,
-    });
+    // Keep pending socket strictly SEPARATE from authenticated this.sockets!
+    // An unauthenticated socket NEVER replaces or routes for an existing fp.
+    this.pendingSockets.set(connId, { ws: server, attachment });
 
     try {
       server.send(
@@ -326,11 +387,13 @@ export class RoomCoordinator {
         }),
       );
     } catch {
-      this.rejectAndClose(fingerprint, server, "CHALLENGE_SEND_FAILED");
+      this.rejectPendingSocket(connId, server, "CHALLENGE_SEND_FAILED");
     }
 
-    await this.scheduleNextAlarm();
-    this.setupSocketListeners(server, fingerprint);
+    await this.scheduleNextAlarm(
+      attachment.createdAt + SIGNALING_LIMITS.AUTH_TIMEOUT_MS,
+    );
+    this.setupSocketListeners(server, connId, fingerprint);
 
     return new Response(null, {
       status: 101,
@@ -338,16 +401,16 @@ export class RoomCoordinator {
     } as unknown as ResponseInit);
   }
 
-  private rejectAndClose(
-    fingerprint: string,
-    ws: WebSocket,
+  /**
+   * Closes ONLY a pending unauthenticated socket — NEVER touches an existing
+   * authenticated socket for the same claimed fingerprint.
+   */
+  private rejectPendingSocket(
+    connId: string,
+    ws: WebSocketWithAttachment,
     errorCode: string,
   ): void {
-    const pending = this.pendingAuth.get(fingerprint);
-    if (pending?.timer) clearTimeout(pending.timer);
-    this.pendingAuth.delete(fingerprint);
-    this.authenticatedFps.delete(fingerprint);
-    this.sockets.delete(fingerprint);
+    this.pendingSockets.delete(connId);
     try {
       if (ws.readyState === 1) {
         ws.send(
@@ -365,18 +428,18 @@ export class RoomCoordinator {
   }
 
   private async verifyAuthMessage(
-    senderFp: string,
+    connId: string,
+    pendingAtt: ClientAttachment,
     msg: SignalingRoomMessage,
-    ws: WebSocket,
+    ws: WebSocketWithAttachment,
   ): Promise<boolean> {
-    const pending = this.pendingAuth.get(senderFp);
-    if (!pending) {
-      this.rejectAndClose(senderFp, ws, "NO_PENDING_CHALLENGE");
+    if (!pendingAtt.nonce) {
+      this.rejectPendingSocket(connId, ws, "NO_PENDING_CHALLENGE");
       return false;
     }
 
-    if (Date.now() - pending.createdAt > SIGNALING_LIMITS.AUTH_TIMEOUT_MS) {
-      this.rejectAndClose(senderFp, ws, "AUTH_TIMEOUT");
+    if (Date.now() - pendingAtt.createdAt > SIGNALING_LIMITS.AUTH_TIMEOUT_MS) {
+      this.rejectPendingSocket(connId, ws, "AUTH_TIMEOUT");
       return false;
     }
 
@@ -388,12 +451,12 @@ export class RoomCoordinator {
       typeof data.sig !== "string" ||
       typeof data.ts !== "number"
     ) {
-      this.rejectAndClose(senderFp, ws, "INVALID_AUTH_PAYLOAD");
+      this.rejectPendingSocket(connId, ws, "INVALID_AUTH_PAYLOAD");
       return false;
     }
 
     if (Math.abs(Date.now() - data.ts) > SIGNALING_LIMITS.AUTH_CLOCK_SKEW_MS) {
-      this.rejectAndClose(senderFp, ws, "AUTH_TIMESTAMP_SKEW");
+      this.rejectPendingSocket(connId, ws, "AUTH_TIMESTAMP_SKEW");
       return false;
     }
 
@@ -403,57 +466,74 @@ export class RoomCoordinator {
       edPkBytes = hexToBytes(data.edPk);
       sigBytes = hexToBytes(data.sig);
     } catch {
-      this.rejectAndClose(senderFp, ws, "INVALID_AUTH_ENCODING");
+      this.rejectPendingSocket(connId, ws, "INVALID_AUTH_ENCODING");
       return false;
     }
 
     if (edPkBytes.byteLength !== 32 || sigBytes.byteLength !== 64) {
-      this.rejectAndClose(senderFp, ws, "INVALID_KEY_OR_SIG_LENGTH");
+      this.rejectPendingSocket(connId, ws, "INVALID_KEY_OR_SIG_LENGTH");
       return false;
     }
 
     const derivedFp = await computeSha256Hex(edPkBytes);
-    if (derivedFp !== pending.claimedFp) {
-      this.rejectAndClose(senderFp, ws, "FINGERPRINT_MISMATCH");
+    if (derivedFp !== pendingAtt.fp) {
+      this.rejectPendingSocket(connId, ws, "FINGERPRINT_MISMATCH");
       return false;
     }
 
     if (
-      pending.roomId.startsWith("user_") &&
-      pending.roomId.slice(5) !== derivedFp
+      pendingAtt.roomId.startsWith("user_") &&
+      pendingAtt.roomId.slice(5) !== derivedFp
     ) {
-      this.rejectAndClose(senderFp, ws, "FORBIDDEN_ROOM_OWNERSHIP");
+      this.rejectPendingSocket(connId, ws, "FORBIDDEN_ROOM_OWNERSHIP");
       return false;
     }
 
-    const canonical = `${pending.nonce}|${pending.roomId}|${data.ts}`;
+    const canonical = `${pendingAtt.nonce}|${pendingAtt.roomId}|${data.ts}`;
     const valid = await verifyEd25519Challenge(
       edPkBytes,
       sigBytes,
       new TextEncoder().encode(canonical),
     );
     if (!valid) {
-      this.rejectAndClose(senderFp, ws, "INVALID_AUTH_SIGNATURE");
+      this.rejectPendingSocket(connId, ws, "INVALID_AUTH_SIGNATURE");
       return false;
     }
 
-    if (pending.timer) clearTimeout(pending.timer);
-    this.pendingAuth.delete(senderFp);
-    this.authenticatedFps.add(senderFp);
+    // Auth succeeded! NOW close any previous authenticated socket for this fp and promote new socket.
+    this.pendingSockets.delete(connId);
+    const oldSocket = this.sockets.get(derivedFp);
+    if (oldSocket && oldSocket !== ws) {
+      try {
+        oldSocket.close?.(4000, "REPLACED_BY_NEW_SESSION");
+      } catch {
+        // Ignore close error on stale socket
+      }
+    }
+
+    const authedAttachment: ClientAttachment = {
+      connId,
+      fp: derivedFp,
+      roomId: pendingAtt.roomId,
+      authenticated: true,
+      createdAt: Date.now(),
+    };
+    this.writeAttachment(ws, authedAttachment);
+    this.sockets.set(derivedFp, ws);
 
     if (ws.readyState === 1) {
       ws.send(
         JSON.stringify({
           type: "auth_ok",
           senderFingerprint: "server",
-          roomId: pending.roomId,
+          roomId: pendingAtt.roomId,
         }),
       );
     }
 
-    const existingPeers = Array.from(this.getAllSockets().keys()).filter(
-      (fp) => fp !== senderFp && this.authenticatedFps.has(fp),
-    );
+    const existingPeers = Array.from(
+      this.getAllAuthenticatedSockets().keys(),
+    ).filter((fp) => fp !== derivedFp);
     if (existingPeers.length > 0 && ws.readyState === 1) {
       ws.send(
         JSON.stringify({
@@ -464,45 +544,62 @@ export class RoomCoordinator {
       );
     }
 
-    await this.deliverPendingMailbox(senderFp, ws);
+    await this.deliverPendingMailbox(derivedFp, ws);
     return true;
   }
 
-  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
-    let fingerprint = "";
-    if (this.state?.getTags) {
-      const tags = this.state.getTags(ws);
-      if (tags && tags.length > 0 && tags[0]) fingerprint = tags[0];
+  private findAttachmentForSocket(
+    ws: WebSocketWithAttachment,
+  ): ClientAttachment | null {
+    const fromWs = this.readAttachment(ws);
+    if (fromWs) return fromWs;
+    for (const [connId, entry] of this.pendingSockets.entries()) {
+      if (entry.ws === ws) return { ...entry.attachment, connId };
     }
-    if (!fingerprint) {
-      for (const [fp, s] of this.sockets.entries()) {
-        if (s === ws) {
-          fingerprint = fp;
-          break;
-        }
+    for (const [fp, s] of this.sockets.entries()) {
+      if (s === ws) {
+        return {
+          connId: fp,
+          fp,
+          roomId: "",
+          authenticated: true,
+          createdAt: 0,
+        };
       }
     }
-    if (fingerprint) {
-      await this.handleMessage(fingerprint, message);
+    return null;
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    this.hydrateSocketsFromState();
+    const sock = ws as WebSocketWithAttachment;
+    const att = this.findAttachmentForSocket(sock);
+    if (!att) return;
+
+    if (!att.authenticated) {
+      // Enforce auth timeout lazily on wake/message (no setTimeout timers!)
+      if (Date.now() - att.createdAt > SIGNALING_LIMITS.AUTH_TIMEOUT_MS) {
+        this.rejectPendingSocket(att.connId, sock, "AUTH_TIMEOUT");
+        return;
+      }
+      await this.handlePendingSocketMessage(att, sock, message);
+      return;
     }
+
+    await this.handleAuthenticatedMessage(att.fp, message);
   }
 
   async webSocketClose(ws: WebSocket) {
-    let fingerprint = "";
-    if (this.state?.getTags) {
-      const tags = this.state.getTags(ws);
-      if (tags && tags.length > 0 && tags[0]) fingerprint = tags[0];
+    const sock = ws as WebSocketWithAttachment;
+    const att = this.findAttachmentForSocket(sock);
+    if (!att) return;
+    if (!att.authenticated) {
+      this.pendingSockets.delete(att.connId);
+      return;
     }
-    if (!fingerprint) {
-      for (const [fp, s] of this.sockets.entries()) {
-        if (s === ws) {
-          fingerprint = fp;
-          break;
-        }
-      }
-    }
-    if (fingerprint) {
-      this.handleClose(fingerprint);
+    // Only remove from authenticated map if this exact socket is still the active one
+    if (this.sockets.get(att.fp) === sock) {
+      this.handleClose(att.fp);
     }
   }
 
@@ -510,32 +607,77 @@ export class RoomCoordinator {
     await this.webSocketClose(ws);
   }
 
-  private setupSocketListeners(ws: WebSocket, fingerprint: string) {
+  private setupSocketListeners(
+    ws: WebSocketWithAttachment,
+    connId: string,
+    _claimedFp: string,
+  ) {
     ws.addEventListener("message", (event: MessageEvent) => {
-      void this.handleMessage(fingerprint, event.data as string | ArrayBuffer);
+      void this.webSocketMessage(ws, event.data as string | ArrayBuffer);
     });
 
     ws.addEventListener("close", () => {
-      this.handleClose(fingerprint);
+      this.pendingSockets.delete(connId);
+      void this.webSocketClose(ws);
     });
 
     ws.addEventListener("error", () => {
-      this.handleClose(fingerprint);
+      this.pendingSockets.delete(connId);
+      void this.webSocketClose(ws);
     });
   }
 
-  public isAuthenticated(fingerprint: string): boolean {
-    return this.authenticatedFps.has(fingerprint);
+  private async handlePendingSocketMessage(
+    att: ClientAttachment,
+    ws: WebSocketWithAttachment,
+    rawData: string | ArrayBuffer,
+  ): Promise<void> {
+    if (typeof rawData !== "string") {
+      this.rejectPendingSocket(att.connId, ws, "AUTH_REQUIRED");
+      return;
+    }
+    if (rawData.length > SIGNALING_LIMITS.MAX_MESSAGE_BYTES) {
+      this.rejectPendingSocket(att.connId, ws, "PAYLOAD_TOO_LARGE");
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      this.rejectPendingSocket(att.connId, ws, "INVALID_JSON");
+      return;
+    }
+    if (!validateSignalingMessage(parsed) || parsed.type !== "auth") {
+      this.rejectPendingSocket(att.connId, ws, "AUTH_REQUIRED");
+      return;
+    }
+    await this.verifyAuthMessage(att.connId, att, parsed, ws);
   }
 
+  /**
+   * Public message entry point for authenticated callers (and direct unit tests).
+   */
   public async handleMessage(senderFp: string, rawData: string | ArrayBuffer) {
+    this.hydrateSocketsFromState();
+    const authedSock = this.sockets.get(senderFp);
+    if (!authedSock || authedSock.readyState !== 1) {
+      return;
+    }
+    await this.handleAuthenticatedMessage(senderFp, rawData);
+  }
+
+  private async handleAuthenticatedMessage(
+    senderFp: string,
+    rawData: string | ArrayBuffer,
+  ) {
     if (typeof rawData !== "string") return;
     if (rawData.length > SIGNALING_LIMITS.MAX_MESSAGE_BYTES) return;
 
-    // Fast path for plain text heartbeat
+    const senderSocket = this.getAuthenticatedSocket(senderFp);
+    if (!senderSocket) return;
+
     if (rawData === "ping") {
-      const sock = this.getSocket(senderFp);
-      if (sock && sock.readyState === 1) sock.send("pong");
+      senderSocket.send("pong");
       return;
     }
 
@@ -547,44 +689,23 @@ export class RoomCoordinator {
     }
 
     if (!validateSignalingMessage(parsed)) return;
-
     const msg: SignalingRoomMessage = parsed;
-    const senderSocket = this.getSocket(senderFp);
 
-    if (msg.type === "auth") {
-      if (senderSocket) {
-        await this.verifyAuthMessage(senderFp, msg, senderSocket);
-      }
-      return;
-    }
-
-    if (!this.authenticatedFps.has(senderFp)) {
-      if (senderSocket && this.pendingAuth.has(senderFp)) {
-        this.rejectAndClose(senderFp, senderSocket, "AUTH_REQUIRED");
-      }
-      return;
-    }
-
-    // Per-fingerprint rate limit inside DO
     if (!this.checkFingerprintRateLimit(senderFp)) {
-      if (senderSocket && senderSocket.readyState === 1) {
-        senderSocket.send(
-          JSON.stringify({
-            type: "auth_error",
-            senderFingerprint: "server",
-            data: { error: "RATE_LIMIT_EXCEEDED" },
-          }),
-        );
-      }
+      senderSocket.send(
+        JSON.stringify({
+          type: "auth_error",
+          senderFingerprint: "server",
+          data: { error: "RATE_LIMIT_EXCEEDED" },
+        }),
+      );
       return;
     }
 
     if (msg.type === "ping") {
-      if (senderSocket && senderSocket.readyState === 1) {
-        senderSocket.send(
-          JSON.stringify({ type: "pong", senderFingerprint: "server" }),
-        );
-      }
+      senderSocket.send(
+        JSON.stringify({ type: "pong", senderFingerprint: "server" }),
+      );
       return;
     }
 
@@ -605,9 +726,7 @@ export class RoomCoordinator {
       msg.type === "call_signal"
     ) {
       if (!msg.targetFingerprint) return;
-      const targetSocket = this.authenticatedFps.has(msg.targetFingerprint)
-        ? this.getSocket(msg.targetFingerprint)
-        : undefined;
+      const targetSocket = this.getAuthenticatedSocket(msg.targetFingerprint);
       if (targetSocket) {
         targetSocket.send(
           JSON.stringify({
@@ -628,16 +747,12 @@ export class RoomCoordinator {
     }
 
     if (msg.type === "mailbox_fetch") {
-      if (senderSocket) {
-        await this.deliverPendingMailbox(senderFp, senderSocket);
-      }
+      await this.deliverPendingMailbox(senderFp, senderSocket);
       return;
     }
 
     if (msg.targetFingerprint) {
-      const targetSocket = this.authenticatedFps.has(msg.targetFingerprint)
-        ? this.getSocket(msg.targetFingerprint)
-        : undefined;
+      const targetSocket = this.getAuthenticatedSocket(msg.targetFingerprint);
       if (targetSocket) {
         targetSocket.send(
           JSON.stringify({
@@ -651,13 +766,9 @@ export class RoomCoordinator {
       return;
     }
 
-    const allSockets = this.getAllSockets();
+    const allSockets = this.getAllAuthenticatedSockets();
     for (const [otherFp, socket] of allSockets.entries()) {
-      if (
-        otherFp !== senderFp &&
-        this.authenticatedFps.has(otherFp) &&
-        socket.readyState === 1
-      ) {
+      if (otherFp !== senderFp && socket.readyState === 1) {
         socket.send(
           JSON.stringify({
             ...msg,
@@ -669,17 +780,12 @@ export class RoomCoordinator {
   }
 
   public handleClose(fingerprint: string) {
-    const pending = this.pendingAuth.get(fingerprint);
-    if (pending?.timer) clearTimeout(pending.timer);
-    this.pendingAuth.delete(fingerprint);
-    const wasAuth = this.authenticatedFps.delete(fingerprint);
-    this.sockets.delete(fingerprint);
+    const removed = this.sockets.delete(fingerprint);
+    if (!removed) return;
 
-    if (!wasAuth) return;
-
-    const allSockets = this.getAllSockets();
-    for (const [otherFp, socket] of allSockets.entries()) {
-      if (this.authenticatedFps.has(otherFp) && socket.readyState === 1) {
+    const allSockets = this.getAllAuthenticatedSockets();
+    for (const socket of allSockets.values()) {
+      if (socket.readyState === 1) {
         socket.send(
           JSON.stringify({
             type: "leave",
@@ -719,13 +825,9 @@ export class RoomCoordinator {
     }
   }
 
-  /**
-   * Delivers pending records for recipient WITHOUT deleting them.
-   * Records are removed only after recipient sends `mailbox_ack { ids }`.
-   */
   private async deliverPendingMailbox(
     fingerprint: string,
-    socket: WebSocket,
+    socket: WebSocketWithAttachment,
   ): Promise<void> {
     await this.purgeExpiredMailbox();
     const storage = this.getStorage();
@@ -759,9 +861,6 @@ export class RoomCoordinator {
     }
   }
 
-  /**
-   * Deletes mailbox records owned by `recipientFp` whose IDs appear in `ids`.
-   */
   public async acknowledgeMailbox(
     recipientFp: string,
     ids: string[],
@@ -782,10 +881,6 @@ export class RoomCoordinator {
     return deleted;
   }
 
-  /**
-   * Persists an offline encrypted envelope exclusively in DO storage.
-   * Keyed `mbx:<recipientFp>:<ts>:<id>` with per-recipient and per-sender caps.
-   */
   private async depositMailbox(
     senderFp: string,
     targetFp: string,
@@ -809,7 +904,7 @@ export class RoomCoordinator {
       existing.size >= SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_ROOM ||
       senderCount >= SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_SENDER
     ) {
-      const socket = this.getSocket(senderFp);
+      const socket = this.getAuthenticatedSocket(senderFp);
       if (socket && socket.readyState === 1) {
         socket.send(
           JSON.stringify({
@@ -839,9 +934,6 @@ export class RoomCoordinator {
     return true;
   }
 
-  /**
-   * Purges expired records directly from DO storage and returns the count purged.
-   */
   public async purgeExpiredMailbox(now = Date.now()): Promise<number> {
     const storage = this.getStorage();
     if (!storage?.list || !storage?.delete) return 0;
@@ -869,12 +961,30 @@ export class RoomCoordinator {
     return all.size;
   }
 
-  private async scheduleNextAlarm(): Promise<void> {
+  /**
+   * Purges expired pending (unauthenticated) sockets without relying on setTimeout timers.
+   */
+  public purgeExpiredPendingAuth(now = Date.now()): number {
+    this.hydrateSocketsFromState();
+    let closed = 0;
+    for (const [connId, entry] of Array.from(this.pendingSockets.entries())) {
+      if (now - entry.attachment.createdAt > SIGNALING_LIMITS.AUTH_TIMEOUT_MS) {
+        this.rejectPendingSocket(connId, entry.ws, "AUTH_TIMEOUT");
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
+  private async scheduleNextAlarm(earliestHint?: number): Promise<void> {
     const storage = this.getStorage();
     if (!storage?.setAlarm) return;
 
     let nextExpiry =
       Date.now() + SIGNALING_LIMITS.ROOM_EXPIRATION_SECONDS * 1000;
+    if (earliestHint !== undefined && earliestHint < nextExpiry) {
+      nextExpiry = earliestHint;
+    }
 
     if (storage.list) {
       const all = await storage.list<MailboxRecord>({
@@ -890,18 +1000,23 @@ export class RoomCoordinator {
     await storage.setAlarm(nextExpiry);
   }
 
-  /**
-   * Purges ONLY expired records from storage. NEVER calls deleteAll() while records remain!
-   */
   async alarm(): Promise<void> {
+    this.hydrateSocketsFromState();
+    // Clean up unauthenticated sockets that exceeded AUTH_TIMEOUT_MS across hibernation
+    this.purgeExpiredPendingAuth();
     await this.purgeExpiredMailbox();
+
     const remaining = await this.getMailboxCount();
     if (remaining > 0) {
       await this.scheduleNextAlarm();
       return;
     }
-    const active = this.getAllSockets();
-    if (active.size === 0 && remaining === 0) {
+    const active = this.getAllAuthenticatedSockets();
+    if (
+      active.size === 0 &&
+      this.pendingSockets.size === 0 &&
+      remaining === 0
+    ) {
       const storage = this.getStorage();
       if (storage?.deleteAll) {
         await storage.deleteAll();

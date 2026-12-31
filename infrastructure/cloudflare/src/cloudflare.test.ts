@@ -5,6 +5,7 @@ import worker, {
   SIGNALING_LIMITS,
   type DurableObjectStateLike,
   type MailboxRecord,
+  type WebSocketWithAttachment,
 } from "./index";
 
 async function generateEd25519Identity() {
@@ -39,12 +40,53 @@ async function generateEd25519Identity() {
   };
 }
 
+function createMockWebSocket() {
+  const sent: string[] = [];
+  let attachment: unknown = null;
+  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+  return {
+    readyState: 1,
+    sent,
+    send: vi.fn((msg: string) => sent.push(msg)),
+    close: vi.fn(function (this: { readyState: number }) {
+      this.readyState = 3;
+    }),
+    accept: vi.fn(),
+    serializeAttachment(att: unknown) {
+      attachment = structuredClone(att);
+    },
+    deserializeAttachment() {
+      return attachment ? structuredClone(attachment) : null;
+    },
+    addEventListener: vi.fn((event: string, cb: (ev: unknown) => void) => {
+      const arr = listeners.get(event) ?? [];
+      arr.push(cb);
+      listeners.set(event, arr);
+    }),
+  } as unknown as WebSocketWithAttachment & {
+    sent: string[];
+    close: ReturnType<typeof vi.fn>;
+  };
+}
+
 function createMockDoState() {
   const store = new Map<string, unknown>();
+  const acceptedSockets: Array<{ ws: WebSocket; tags: string[] }> = [];
   let lastAlarm: number | null = null;
   let deleteAllCalls = 0;
 
   const state: DurableObjectStateLike = {
+    acceptWebSocket(ws: WebSocket, tags: string[] = []) {
+      acceptedSockets.push({ ws, tags });
+    },
+    getWebSockets() {
+      return acceptedSockets
+        .filter((e) => e.ws.readyState === 1)
+        .map((e) => e.ws);
+    },
+    getTags(ws: WebSocket) {
+      return acceptedSockets.find((e) => e.ws === ws)?.tags ?? [];
+    },
     storage: {
       async get<T>(key: string) {
         return store.get(key) as T | undefined;
@@ -78,30 +120,47 @@ function createMockDoState() {
   return {
     state,
     store,
+    acceptedSockets,
     getLastAlarm: () => lastAlarm,
     getDeleteAllCalls: () => deleteAllCalls,
   };
 }
 
-function createMockWebSocket() {
-  const sent: string[] = [];
-  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+function installMockWebSocketGlobals() {
+  const originalWSP = (globalThis as Record<string, unknown>)["WebSocketPair"];
+  const originalResponse = globalThis.Response;
+  const createdServers: Array<ReturnType<typeof createMockWebSocket>> = [];
+
+  class MockWebSocketPair {
+    0: WebSocketWithAttachment;
+    1: ReturnType<typeof createMockWebSocket>;
+    constructor() {
+      this[0] = createMockWebSocket();
+      this[1] = createMockWebSocket();
+      createdServers.push(this[1]);
+    }
+  }
+  (globalThis as Record<string, unknown>)["WebSocketPair"] = MockWebSocketPair;
+  globalThis.Response = class MockResponse {
+    status: number;
+    body: unknown;
+    webSocket?: WebSocket;
+    constructor(
+      body: unknown,
+      init?: { status?: number; webSocket?: WebSocket },
+    ) {
+      this.body = body;
+      this.status = init?.status ?? 200;
+      if (init?.webSocket) this.webSocket = init.webSocket;
+    }
+  } as unknown as typeof Response;
+
   return {
-    readyState: 1,
-    sent,
-    send: vi.fn((msg: string) => sent.push(msg)),
-    close: vi.fn(function (this: { readyState: number }) {
-      this.readyState = 3;
-    }),
-    accept: vi.fn(),
-    addEventListener: vi.fn((event: string, cb: (ev: unknown) => void) => {
-      const arr = listeners.get(event) ?? [];
-      arr.push(cb);
-      listeners.set(event, arr);
-    }),
-  } as unknown as WebSocket & {
-    sent: string[];
-    close: ReturnType<typeof vi.fn>;
+    createdServers,
+    restore() {
+      (globalThis as Record<string, unknown>)["WebSocketPair"] = originalWSP;
+      globalThis.Response = originalResponse;
+    },
   };
 }
 
@@ -113,7 +172,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
         senderFingerprint: "fp-1234",
       }),
     ).toBe(true);
-
     expect(validateSignalingMessage(null)).toBe(false);
     expect(validateSignalingMessage({})).toBe(false);
     expect(validateSignalingMessage({ type: "offer" })).toBe(false);
@@ -130,7 +188,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
       },
     };
     const response = await worker.fetch(request, env);
-
     expect(response.status).toBe(200);
     const body = (await response.json()) as {
       status: string;
@@ -142,173 +199,252 @@ describe("Cloudflare Signaling Infrastructure", () => {
     expect(body.limits.maxClientsPerRoom).toBe(8);
   });
 
-  it("RoomCoordinator should relay messages between authenticated peers", async () => {
-    const { state } = createMockDoState();
-    const coordinator = new RoomCoordinator(state, {});
-    const mockSocketA = createMockWebSocket();
-    const mockSocketB = createMockWebSocket();
-
-    const socketsMap = (
-      coordinator as unknown as { sockets: Map<string, WebSocket> }
-    ).sockets;
-    const authSet = (
-      coordinator as unknown as { authenticatedFps: Set<string> }
-    ).authenticatedFps;
-    socketsMap.set("fp-peer-a", mockSocketA);
-    socketsMap.set("fp-peer-b", mockSocketB);
-    authSet.add("fp-peer-a");
-    authSet.add("fp-peer-b");
-
-    await coordinator.handleMessage(
-      "fp-peer-a",
-      JSON.stringify({ type: "ping", senderFingerprint: "fp-peer-a" }),
-    );
-    expect(mockSocketA.send).toHaveBeenCalledWith(
-      expect.stringContaining('"type":"pong"'),
-    );
-
-    await coordinator.handleMessage(
-      "fp-peer-a",
-      JSON.stringify({
-        type: "offer",
-        senderFingerprint: "fp-peer-a",
-        targetFingerprint: "fp-peer-b",
-        data: { sdp: "mock-sdp" },
-      }),
-    );
-    expect(mockSocketB.send).toHaveBeenCalledWith(
-      expect.stringContaining('"targetFingerprint":"fp-peer-b"'),
-    );
-
-    coordinator.handleClose("fp-peer-a");
-    expect(coordinator.getClientCount()).toBe(1);
-    expect(mockSocketB.send).toHaveBeenCalledWith(
-      expect.stringContaining('"type":"leave"'),
-    );
-  });
-
-  it("RoomCoordinator should authenticate via Ed25519 challenge-response and reject spoofing", async () => {
+  it("should survive wake-from-hibernation and allow authenticated client to keep sending", async () => {
     const alice = await generateEd25519Identity();
-    const mallory = await generateEd25519Identity();
-
-    const originalWSP = (globalThis as Record<string, unknown>)[
-      "WebSocketPair"
-    ];
-    const originalResponse = globalThis.Response;
-
-    class MockWebSocketPair {
-      0: WebSocket;
-      1: WebSocket;
-      constructor() {
-        this[0] = createMockWebSocket();
-        this[1] = createMockWebSocket();
-      }
-    }
-    (globalThis as Record<string, unknown>)["WebSocketPair"] =
-      MockWebSocketPair;
-    globalThis.Response = class MockResponse {
-      status: number;
-      body: unknown;
-      webSocket?: WebSocket;
-      constructor(
-        body: unknown,
-        init?: { status?: number; webSocket?: WebSocket },
-      ) {
-        this.body = body;
-        this.status = init?.status ?? 200;
-        if (init?.webSocket) this.webSocket = init.webSocket;
-      }
-    } as unknown as typeof Response;
+    const bob = await generateEd25519Identity();
+    const mock = installMockWebSocketGlobals();
 
     try {
-      const { state } = createMockDoState();
-      const coordinator = new RoomCoordinator(state, {});
+      const mockDo = createMockDoState();
+      const do1 = new RoomCoordinator(mockDo.state, {});
 
-      const hijackResp = await coordinator.fetch(
+      // Alice authenticates on DO instance 1
+      await do1.fetch(
         new Request(
-          `https://sig.example/api/room/user_${alice.fp}/ws?fp=${mallory.fp}`,
+          `https://sig.example/api/room/shared_room/ws?fp=${alice.fp}`,
           { headers: { Upgrade: "websocket" } },
         ),
       );
-      expect(hijackResp.status).toBe(403);
-
-      await coordinator.fetch(
-        new Request(
-          `https://sig.example/api/room/user_${alice.fp}/ws?fp=${alice.fp}`,
-          { headers: { Upgrade: "websocket" } },
-        ),
-      );
-      const sockMap = (
-        coordinator as unknown as {
-          sockets: Map<string, ReturnType<typeof createMockWebSocket>>;
-        }
-      ).sockets;
-      const malloryServerSock = sockMap.get(alice.fp)!;
-      const challengeFrame = JSON.parse(malloryServerSock.sent[0]!) as {
-        type: string;
+      const aliceWs = mock.createdServers[0]!;
+      const aliceCh = JSON.parse(aliceWs.sent[0]!) as {
         data: { nonce: string; roomId: string };
       };
-      expect(challengeFrame.type).toBe("challenge");
-      expect(coordinator.isAuthenticated(alice.fp)).toBe(false);
-
-      const ts = Date.now();
-      const badSig = await mallory.sign(
-        `${challengeFrame.data.nonce}|${challengeFrame.data.roomId}|${ts}`,
-      );
-      await coordinator.handleMessage(
-        alice.fp,
+      const ts1 = Date.now();
+      await do1.webSocketMessage(
+        aliceWs,
         JSON.stringify({
           type: "auth",
           senderFingerprint: alice.fp,
-          data: { edPk: mallory.edPkHex, sig: badSig, ts },
+          data: {
+            edPk: alice.edPkHex,
+            sig: await alice.sign(
+              `${aliceCh.data.nonce}|${aliceCh.data.roomId}|${ts1}`,
+            ),
+            ts: ts1,
+          },
         }),
       );
-      expect(coordinator.isAuthenticated(alice.fp)).toBe(false);
-      expect(malloryServerSock.close).toHaveBeenCalledWith(
-        4401,
-        "FINGERPRINT_MISMATCH",
-      );
+      expect(do1.isAuthenticated(alice.fp)).toBe(true);
 
-      await coordinator.fetch(
+      // Bob authenticates on DO instance 1
+      await do1.fetch(
         new Request(
-          `https://sig.example/api/room/user_${alice.fp}/ws?fp=${alice.fp}`,
+          `https://sig.example/api/room/shared_room/ws?fp=${bob.fp}`,
           { headers: { Upgrade: "websocket" } },
         ),
       );
-      const aliceServerSock = sockMap.get(alice.fp)!;
-      const aliceChallenge = JSON.parse(aliceServerSock.sent[0]!) as {
+      const bobWs = mock.createdServers[1]!;
+      const bobCh = JSON.parse(bobWs.sent[0]!) as {
         data: { nonce: string; roomId: string };
       };
       const ts2 = Date.now();
-      const goodSig = await alice.sign(
-        `${aliceChallenge.data.nonce}|${aliceChallenge.data.roomId}|${ts2}`,
+      await do1.webSocketMessage(
+        bobWs,
+        JSON.stringify({
+          type: "auth",
+          senderFingerprint: bob.fp,
+          data: {
+            edPk: bob.edPkHex,
+            sig: await bob.sign(
+              `${bobCh.data.nonce}|${bobCh.data.roomId}|${ts2}`,
+            ),
+            ts: ts2,
+          },
+        }),
       );
-      await coordinator.handleMessage(
-        alice.fp,
+      expect(do1.isAuthenticated(bob.fp)).toBe(true);
+
+      // SIMULATE HIBERNATION WAKE: Brand-new RoomCoordinator with empty in-memory maps!
+      const doAfterWake = new RoomCoordinator(mockDo.state, {});
+      expect(doAfterWake.isAuthenticated(alice.fp)).toBe(true);
+      expect(doAfterWake.isAuthenticated(bob.fp)).toBe(true);
+
+      // Alice sends a message directly through webSocketMessage after wake -> Bob receives it!
+      await doAfterWake.webSocketMessage(
+        aliceWs,
+        JSON.stringify({
+          type: "chat_message",
+          senderFingerprint: alice.fp,
+          targetFingerprint: bob.fp,
+          data: "encrypted-after-wake",
+        }),
+      );
+      expect(bobWs.sent.some((s) => s.includes("encrypted-after-wake"))).toBe(
+        true,
+      );
+    } finally {
+      mock.restore();
+    }
+  });
+
+  it("impostor connect must NOT receive victim frames and must NOT evict victim", async () => {
+    const alice = await generateEd25519Identity();
+    const bob = await generateEd25519Identity();
+    const mallory = await generateEd25519Identity();
+    const mock = installMockWebSocketGlobals();
+
+    try {
+      const mockDo = createMockDoState();
+      const coordinator = new RoomCoordinator(mockDo.state, {});
+
+      // 1. Real Alice connects & authenticates
+      await coordinator.fetch(
+        new Request(
+          `https://sig.example/api/room/user_${alice.fp}/ws?fp=${alice.fp}`,
+          { headers: { Upgrade: "websocket" } },
+        ),
+      );
+      const aliceWs = mock.createdServers[0]!;
+      const aliceCh = JSON.parse(aliceWs.sent[0]!) as {
+        data: { nonce: string; roomId: string };
+      };
+      const ts1 = Date.now();
+      await coordinator.webSocketMessage(
+        aliceWs,
         JSON.stringify({
           type: "auth",
           senderFingerprint: alice.fp,
-          data: { edPk: alice.edPkHex, sig: goodSig, ts: ts2 },
+          data: {
+            edPk: alice.edPkHex,
+            sig: await alice.sign(
+              `${aliceCh.data.nonce}|${aliceCh.data.roomId}|${ts1}`,
+            ),
+            ts: ts1,
+          },
         }),
       );
       expect(coordinator.isAuthenticated(alice.fp)).toBe(true);
+
+      // 2. Mallory opens a pending socket claiming Alice's fp (does NOT auth yet!)
+      await coordinator.fetch(
+        new Request(
+          `https://sig.example/api/room/user_${alice.fp}/ws?fp=${alice.fp}`,
+          { headers: { Upgrade: "websocket" } },
+        ),
+      );
+      const malloryWs = mock.createdServers[1]!;
+
+      // Bob delivers a live frame to Alice while Mallory's pending socket is open
+      await coordinator.fetch(
+        new Request("https://sig.example/internal/deliver", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "chat_message",
+            senderFingerprint: bob.fp,
+            targetFingerprint: alice.fp,
+            data: "secret-frame-for-alice-only",
+          }),
+        }),
+      );
+
+      // Alice receives the frame; Mallory does NOT!
       expect(
-        aliceServerSock.sent.some((s) => s.includes('"type":"auth_ok"')),
+        aliceWs.sent.some((s) => s.includes("secret-frame-for-alice-only")),
+      ).toBe(true);
+      expect(
+        malloryWs.sent.some((s) => s.includes("secret-frame-for-alice-only")),
+      ).toBe(false);
+
+      // 3. Mallory submits invalid auth (her own key claiming Alice's fp) -> ONLY Mallory's socket closes!
+      const malloryCh = JSON.parse(malloryWs.sent[0]!) as {
+        data: { nonce: string; roomId: string };
+      };
+      const ts2 = Date.now();
+      await coordinator.webSocketMessage(
+        malloryWs,
+        JSON.stringify({
+          type: "auth",
+          senderFingerprint: alice.fp,
+          data: {
+            edPk: mallory.edPkHex,
+            sig: await mallory.sign(
+              `${malloryCh.data.nonce}|${malloryCh.data.roomId}|${ts2}`,
+            ),
+            ts: ts2,
+          },
+        }),
+      );
+      expect(malloryWs.close).toHaveBeenCalledWith(
+        4401,
+        "FINGERPRINT_MISMATCH",
+      );
+      expect(aliceWs.close).not.toHaveBeenCalled();
+      expect(coordinator.isAuthenticated(alice.fp)).toBe(true);
+
+      // 4. Alice STILL receives live frames after Mallory's eviction
+      await coordinator.fetch(
+        new Request("https://sig.example/internal/deliver", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "chat_message",
+            senderFingerprint: bob.fp,
+            targetFingerprint: alice.fp,
+            data: "still-connected-frame",
+          }),
+        }),
+      );
+      expect(
+        aliceWs.sent.some((s) => s.includes("still-connected-frame")),
       ).toBe(true);
     } finally {
-      (globalThis as Record<string, unknown>)["WebSocketPair"] = originalWSP;
-      globalThis.Response = originalResponse;
+      mock.restore();
+    }
+  });
+
+  it("should reject expired pending auth in alarm() without setTimeout timers", async () => {
+    const alice = await generateEd25519Identity();
+    const mock = installMockWebSocketGlobals();
+
+    try {
+      const mockDo = createMockDoState();
+      const coordinator = new RoomCoordinator(mockDo.state, {});
+
+      await coordinator.fetch(
+        new Request(
+          `https://sig.example/api/room/user_${alice.fp}/ws?fp=${alice.fp}`,
+          { headers: { Upgrade: "websocket" } },
+        ),
+      );
+      const pendingWs = mock.createdServers[0]!;
+
+      // Advance creation timestamp past AUTH_TIMEOUT_MS via attachment
+      const att = pendingWs.deserializeAttachment?.() as Record<
+        string,
+        unknown
+      >;
+      pendingWs.serializeAttachment?.({
+        ...att,
+        createdAt: Date.now() - SIGNALING_LIMITS.AUTH_TIMEOUT_MS - 1000,
+      });
+
+      const doWake = new RoomCoordinator(mockDo.state, {});
+      await doWake.alarm();
+      expect(pendingWs.close).toHaveBeenCalledWith(4401, "AUTH_TIMEOUT");
+    } finally {
+      mock.restore();
     }
   });
 
   it("RoomCoordinator should survive hibernation, enforce ack-before-delete, and purge by TTL without deleteAll", async () => {
     const mockDo = createMockDoState();
-
-    // Instance 1: Alice deposits encrypted mail for offline Bob
     const instance1 = new RoomCoordinator(mockDo.state, {});
-    (
-      instance1 as unknown as { authenticatedFps: Set<string> }
-    ).authenticatedFps.add("fp-alice");
+    const aliceWs = createMockWebSocket();
+    (instance1 as unknown as { sockets: Map<string, WebSocket> }).sockets.set(
+      "fp-alice",
+      aliceWs,
+    );
 
     await instance1.handleMessage(
       "fp-alice",
@@ -323,22 +459,16 @@ describe("Cloudflare Signaling Infrastructure", () => {
     expect(await instance1.getMailboxCount("fp-bob")).toBe(1);
     expect(mockDo.getLastAlarm()).not.toBeNull();
 
-    // Simulate DO hibernation restart: brand new RoomCoordinator over same storage!
     const instance2 = new RoomCoordinator(mockDo.state, {});
-    // Alarm fires while no sockets connected — MUST NOT wipe unexpired mail!
     await instance2.alarm();
     expect(mockDo.getDeleteAllCalls()).toBe(0);
     expect(await instance2.getMailboxCount("fp-bob")).toBe(1);
 
-    // Bob connects and fetches mailbox — MUST NOT delete before mailbox_ack!
     const mockSocketBob = createMockWebSocket();
     (instance2 as unknown as { sockets: Map<string, WebSocket> }).sockets.set(
       "fp-bob",
       mockSocketBob,
     );
-    (
-      instance2 as unknown as { authenticatedFps: Set<string> }
-    ).authenticatedFps.add("fp-bob");
 
     await instance2.handleMessage(
       "fp-bob",
@@ -353,11 +483,8 @@ describe("Cloudflare Signaling Infrastructure", () => {
     expect(delivered.mailboxMessages[0]?.envelope).toBe(
       "encrypted-cbor-envelope-1",
     );
-
-    // Still present until Bob explicitly acknowledges!
     expect(await instance2.getMailboxCount("fp-bob")).toBe(1);
 
-    // Now Bob sends mailbox_ack -> deleted!
     await instance2.handleMessage(
       "fp-bob",
       JSON.stringify({
@@ -377,11 +504,7 @@ describe("Cloudflare Signaling Infrastructure", () => {
       "fp-alice",
       aliceSock,
     );
-    (
-      coordinator as unknown as { authenticatedFps: Set<string> }
-    ).authenticatedFps.add("fp-alice");
 
-    // Deposit up to MAX_MAILBOX_MESSAGES_PER_SENDER + 1
     for (
       let i = 0;
       i < SIGNALING_LIMITS.MAX_MAILBOX_MESSAGES_PER_SENDER + 1;
@@ -405,7 +528,6 @@ describe("Cloudflare Signaling Infrastructure", () => {
       aliceSock.sent.some((s) => s.includes("MAILBOX_CAPACITY_EXCEEDED")),
     ).toBe(true);
 
-    // Purge far in the future clears all expired entries
     const purged = await coordinator.purgeExpiredMailbox(
       Date.now() + SIGNALING_LIMITS.MAILBOX_TTL_SECONDS * 1000 + 5000,
     );
