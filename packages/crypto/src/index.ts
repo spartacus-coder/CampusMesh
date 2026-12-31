@@ -10,6 +10,8 @@ export * from "./x25519";
 export * from "./fingerprint";
 export * from "./keystore";
 export * from "./ratchet";
+export * from "./sealed-box";
+export { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
 
 export interface ICryptoEngine {
   generateRandomBytes(length: number): Uint8Array;

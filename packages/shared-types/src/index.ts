@@ -244,3 +244,33 @@ export interface HistorySyncBatch {
     isOutgoing: boolean;
   }>;
 }
+
+/**
+ * End-to-end encrypted, Ed25519-signed SecureEnvelope v1 payload kinds.
+ */
+export type SecureEnvelopeKind =
+  "chat" | "ack" | "call" | "file-meta" | "group" | "dtn";
+
+/**
+ * Serialized Double Ratchet session state persisted locally via IStoragePort.
+ * Never transmitted over any network.
+ */
+export interface RatchetSessionRecord {
+  peerFingerprint: string;
+  peerEd25519PublicKey: string; // hex
+  peerX25519PublicKey: string; // hex
+  stateJson: string; // serialized DoubleRatchetSession state
+  updatedAt: number;
+}
+
+/**
+ * Counters for rejected/dropped unauthenticated or invalid envelopes.
+ */
+export interface CryptoDropMetrics {
+  invalidFormat: number;
+  invalidSignature: number;
+  fingerprintMismatch: number;
+  replayDropped: number;
+  decryptionFailed: number;
+  untrustedPlaintextDropped: number;
+}

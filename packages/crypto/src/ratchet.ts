@@ -25,6 +25,20 @@ export interface EncryptedMessagePayload {
   iv: string; // hex
 }
 
+export interface SerializedRatchetState {
+  version: 1;
+  dhsPublicKey: string; // hex
+  dhsPrivateKey: string; // hex
+  dhrPublicKey: string | null; // hex
+  rk: string; // hex
+  cks: string | null; // hex
+  ckr: string | null; // hex
+  ns: number;
+  nr: number;
+  pn: number;
+  skippedMessageKeys: Array<[string, string]>; // [id, hexKey]
+}
+
 const MAX_SKIPPED_KEYS = 50;
 
 /**
@@ -104,6 +118,72 @@ export class DoubleRatchetSession {
 
   public getDhPublicKey(): Uint8Array {
     return this.dhs.publicKey;
+  }
+
+  /**
+   * Exports session state for local persistence (via IStoragePort).
+   */
+  public serialize(): SerializedRatchetState {
+    return {
+      version: 1,
+      dhsPublicKey: bytesToHex(this.dhs.publicKey),
+      dhsPrivateKey: bytesToHex(this.dhs.privateKey),
+      dhrPublicKey: this.dhr ? bytesToHex(this.dhr) : null,
+      rk: bytesToHex(this.rk),
+      cks: this.cks ? bytesToHex(this.cks) : null,
+      ckr: this.ckr ? bytesToHex(this.ckr) : null,
+      ns: this.ns,
+      nr: this.nr,
+      pn: this.pn,
+      skippedMessageKeys: Array.from(this.skippedMessageKeys.entries()).map(
+        ([k, v]) => [k, bytesToHex(v)],
+      ),
+    };
+  }
+
+  /**
+   * Restores a DoubleRatchetSession from persisted state.
+   */
+  public static deserialize(
+    state: SerializedRatchetState,
+  ): DoubleRatchetSession {
+    if (!state || state.version !== 1) {
+      throw new Error("Unsupported serialized ratchet state version");
+    }
+    const localKp: X25519KeyPair = {
+      publicKey: hexToBytes(state.dhsPublicKey),
+      privateKey: hexToBytes(state.dhsPrivateKey),
+    };
+    const session = new DoubleRatchetSession(
+      hexToBytes(state.rk),
+      localKp,
+      undefined,
+      false,
+    );
+    session.dhr = state.dhrPublicKey ? hexToBytes(state.dhrPublicKey) : null;
+    session.cks = state.cks ? hexToBytes(state.cks) : null;
+    session.ckr = state.ckr ? hexToBytes(state.ckr) : null;
+    session.ns = state.ns;
+    session.nr = state.nr;
+    session.pn = state.pn;
+    session.skippedMessageKeys = new Map(
+      state.skippedMessageKeys.map(([k, v]) => [k, hexToBytes(v)]),
+    );
+    return session;
+  }
+
+  /**
+   * Zeros sensitive in-memory ratchet key material.
+   */
+  public zeroize(): void {
+    this.dhs.privateKey.fill(0);
+    this.rk.fill(0);
+    this.cks?.fill(0);
+    this.ckr?.fill(0);
+    for (const key of this.skippedMessageKeys.values()) {
+      key.fill(0);
+    }
+    this.skippedMessageKeys.clear();
   }
 
   /**
