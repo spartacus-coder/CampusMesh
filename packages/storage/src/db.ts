@@ -8,6 +8,7 @@ import type {
   WireEnvelope,
   MeshGroup,
   DtnEnvelope,
+  RatchetSessionRecord,
 } from "@campusmesh/shared-types";
 import type { EncryptedKeystoreBlob } from "@campusmesh/crypto";
 
@@ -47,6 +48,7 @@ export class CampusMeshDatabase extends Dexie {
   messages!: EntityTable<StoredMessage, "id">;
   outbox!: EntityTable<QueuedMessage, "id">;
   dtnEnvelopes!: EntityTable<DtnEnvelope, "id">;
+  ratchetSessions!: EntityTable<RatchetSessionRecord, "peerFingerprint">;
 
   constructor(dbName = "CampusMeshDB") {
     super(dbName);
@@ -63,6 +65,10 @@ export class CampusMeshDatabase extends Dexie {
     });
     this.version(2).stores({
       dtnEnvelopes: "id, recipientFingerprint, expiresAt, timestamp",
+    });
+    // Non-destructive v3 schema addition for persisted Double Ratchet session state
+    this.version(3).stores({
+      ratchetSessions: "peerFingerprint, updatedAt",
     });
   }
 }

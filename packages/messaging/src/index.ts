@@ -1,6 +1,8 @@
 export * from "./engine";
 export * from "./call-session";
 export * from "./dtn-router";
+export * from "./session-manager";
+export * from "./logger";
 
 import { DeliveryState, type WireEnvelope } from "@campusmesh/shared-types";
 

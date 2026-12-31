@@ -11,6 +11,7 @@ import type {
   DeliveryState,
   MeshGroup,
   DtnEnvelope,
+  RatchetSessionRecord,
 } from "@campusmesh/shared-types";
 
 export interface IStoragePort {
@@ -46,6 +47,12 @@ export interface IStoragePort {
   getAllDtnEnvelopes(): Promise<DtnEnvelope[]>;
   removeDtnEnvelope(id: string): Promise<void>;
   purgeExpiredDtnEnvelopes(now?: number): Promise<number>;
+  saveRatchetSession(record: RatchetSessionRecord): Promise<void>;
+  getRatchetSession(
+    peerFingerprint: string,
+  ): Promise<RatchetSessionRecord | null>;
+  getAllRatchetSessions(): Promise<RatchetSessionRecord[]>;
+  deleteRatchetSession(peerFingerprint: string): Promise<void>;
   clearAll(): Promise<void>;
 }
 
@@ -218,6 +225,25 @@ export class DexieStorageAdapter implements IStoragePort {
     return expired.length;
   }
 
+  async saveRatchetSession(record: RatchetSessionRecord): Promise<void> {
+    await this.db.ratchetSessions.put(record);
+  }
+
+  async getRatchetSession(
+    peerFingerprint: string,
+  ): Promise<RatchetSessionRecord | null> {
+    const record = await this.db.ratchetSessions.get(peerFingerprint);
+    return record ?? null;
+  }
+
+  async getAllRatchetSessions(): Promise<RatchetSessionRecord[]> {
+    return this.db.ratchetSessions.toArray();
+  }
+
+  async deleteRatchetSession(peerFingerprint: string): Promise<void> {
+    await this.db.ratchetSessions.delete(peerFingerprint);
+  }
+
   async clearAll(): Promise<void> {
     await this.db.transaction(
       "rw",
@@ -230,6 +256,7 @@ export class DexieStorageAdapter implements IStoragePort {
         this.db.messages,
         this.db.outbox,
         this.db.dtnEnvelopes,
+        this.db.ratchetSessions,
       ],
       async () => {
         await Promise.all([
@@ -241,6 +268,7 @@ export class DexieStorageAdapter implements IStoragePort {
           this.db.messages.clear(),
           this.db.outbox.clear(),
           this.db.dtnEnvelopes.clear(),
+          this.db.ratchetSessions.clear(),
         ]);
       },
     );

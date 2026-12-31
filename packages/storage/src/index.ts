@@ -8,6 +8,7 @@ import type {
   DeliveryState,
   MeshGroup,
   DtnEnvelope,
+  RatchetSessionRecord,
 } from "@campusmesh/shared-types";
 import type { IStoragePort } from "./dexie-adapter";
 import type { StoredKeystoreRecord, StoredMessage, QueuedMessage } from "./db";
@@ -21,6 +22,7 @@ export class InMemoryStorageAdapter implements IStoragePort {
   private messages: Map<string, StoredMessage> = new Map();
   private outbox: Map<string, QueuedMessage> = new Map();
   private dtnEnvelopes: Map<string, DtnEnvelope> = new Map();
+  private ratchetSessions: Map<string, RatchetSessionRecord> = new Map();
 
   async saveIdentity(identity: IdentityProfile): Promise<void> {
     this.identity = identity;
@@ -180,6 +182,24 @@ export class InMemoryStorageAdapter implements IStoragePort {
     return count;
   }
 
+  async saveRatchetSession(record: RatchetSessionRecord): Promise<void> {
+    this.ratchetSessions.set(record.peerFingerprint, record);
+  }
+
+  async getRatchetSession(
+    peerFingerprint: string,
+  ): Promise<RatchetSessionRecord | null> {
+    return this.ratchetSessions.get(peerFingerprint) ?? null;
+  }
+
+  async getAllRatchetSessions(): Promise<RatchetSessionRecord[]> {
+    return Array.from(this.ratchetSessions.values());
+  }
+
+  async deleteRatchetSession(peerFingerprint: string): Promise<void> {
+    this.ratchetSessions.delete(peerFingerprint);
+  }
+
   async clearAll(): Promise<void> {
     this.identity = null;
     this.keystores.clear();
@@ -189,5 +209,6 @@ export class InMemoryStorageAdapter implements IStoragePort {
     this.messages.clear();
     this.outbox.clear();
     this.dtnEnvelopes.clear();
+    this.ratchetSessions.clear();
   }
 }
