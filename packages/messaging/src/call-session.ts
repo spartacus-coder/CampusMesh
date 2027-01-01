@@ -600,6 +600,8 @@ export class CallSessionManager {
 
   /**
    * Public hook triggered on `online` events or ICE disconnect/failure.
+   * When the peer connection is already "connected", performs a silent ICE restart
+   * without flipping the call UI state to RECONNECTING.
    */
   public async triggerNetworkRecovery(): Promise<void> {
     if (
@@ -609,10 +611,14 @@ export class CallSessionManager {
     ) {
       return;
     }
-    await this.attemptIceRestart();
+    const alreadyConnected =
+      this.peerConnection?.connectionState === "connected" ||
+      this.peerConnection?.iceConnectionState === "connected" ||
+      this.peerConnection?.iceConnectionState === "completed";
+    await this.attemptIceRestart(alreadyConnected);
   }
 
-  private async attemptIceRestart(): Promise<void> {
+  private async attemptIceRestart(silent = false): Promise<void> {
     const pc = this.peerConnection;
     if (!pc || !this.activeCallId || !this.activePeerFingerprint) return;
     if (this.iceRestartAttempts >= this.maxIceRestarts) {
@@ -620,7 +626,9 @@ export class CallSessionManager {
       return;
     }
     this.iceRestartAttempts += 1;
-    this.setState(CallState.RECONNECTING);
+    if (!silent) {
+      this.setState(CallState.RECONNECTING);
+    }
     try {
       pc.restartIce?.();
       const offer = await pc.createOffer({ iceRestart: true });
@@ -1085,6 +1093,17 @@ export class CallSessionManager {
               await pc.setRemoteDescription(
                 new RTCSessionDescription({ type: "answer", sdp: signal.sdp }),
               );
+              if (
+                this.state === CallState.RECONNECTING &&
+                (pc.connectionState === "connected" ||
+                  pc.iceConnectionState === "connected" ||
+                  pc.iceConnectionState === "completed")
+              ) {
+                this.clearDisconnectTimer();
+                this.iceRestartAttempts = 0;
+                this.onConnectionStateChange?.("connected");
+                this.setState(CallState.CONNECTED);
+              }
             }
           } catch (err) {
             this.logger.warn("Renegotiation signal handling failed", err);

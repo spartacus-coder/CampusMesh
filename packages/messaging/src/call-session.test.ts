@@ -260,4 +260,98 @@ describe("CallSessionManager WebRTC Calling Suite", () => {
     });
     manager.endCall();
   });
+
+  it("should not enter RECONNECTING on silent triggerNetworkRecovery when already connected, and should return to CONNECTED after renegotiation answer", async () => {
+    const origPC = (globalThis as Record<string, unknown>)["RTCPeerConnection"];
+    const origDesc = (globalThis as Record<string, unknown>)[
+      "RTCSessionDescription"
+    ];
+
+    class MockPC {
+      connectionState = "connected";
+      iceConnectionState = "connected";
+      localDescription: { type: string; sdp: string } | null = null;
+      remoteDescription: { type: string; sdp: string } | null = null;
+      onicecandidate: unknown = null;
+      ontrack: unknown = null;
+      onconnectionstatechange: unknown = null;
+      oniceconnectionstatechange: unknown = null;
+      onnegotiationneeded: unknown = null;
+      restartIce = vi.fn();
+      close = vi.fn();
+      getTransceivers = () => [];
+      getSenders = () => [];
+      addTransceiver = vi.fn();
+      async createOffer() {
+        return {
+          type: "offer",
+          sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        };
+      }
+      async setLocalDescription(d: { type: string; sdp: string }) {
+        this.localDescription = d;
+      }
+      async setRemoteDescription(d: { type: string; sdp: string }) {
+        this.remoteDescription = d;
+      }
+    }
+
+    (globalThis as Record<string, unknown>)["RTCPeerConnection"] = MockPC;
+    (globalThis as Record<string, unknown>)["RTCSessionDescription"] = class {
+      type: string;
+      sdp: string;
+      constructor(init: { type: string; sdp: string }) {
+        this.type = init.type;
+        this.sdp = init.sdp;
+      }
+    };
+
+    try {
+      const states: CallState[] = [];
+      const signals: CallSignal[] = [];
+      const mgr = new CallSessionManager({
+        localFingerprint: "fp-alice",
+        sendSignal: (s) => signals.push(s),
+        onStateChanged: (st) => states.push(st),
+        logger: silentLogger,
+      });
+
+      const callId = await mgr.initiateCall("fp-bob", "AUDIO");
+      // Manually transition to CONNECTED via internal connected state callback
+      const priv = mgr as unknown as {
+        state: CallState;
+        iceRestartAttempts: number;
+        peerConnection: MockPC;
+      };
+      priv.state = CallState.CONNECTED;
+      states.length = 0;
+
+      // 1. Healthy link: triggerNetworkRecovery must NOT flip state to RECONNECTING
+      await mgr.triggerNetworkRecovery();
+      expect(mgr.getState()).toBe(CallState.CONNECTED);
+      expect(states).not.toContain(CallState.RECONNECTING);
+      expect(priv.peerConnection.restartIce).toHaveBeenCalledTimes(1);
+
+      // 2. If already in RECONNECTING and renegotiation answer arrives while PC is connected -> returns to CONNECTED
+      priv.state = CallState.RECONNECTING;
+      priv.iceRestartAttempts = 2;
+      await mgr.handleIncomingSignal({
+        type: "call_renegotiate",
+        callId,
+        callType: "AUDIO",
+        callerFingerprint: "fp-bob",
+        recipientFingerprint: "fp-alice",
+        sdpType: "answer",
+        sdp: "v=0\r\n",
+        seq: 10,
+      });
+      expect(mgr.getState()).toBe(CallState.CONNECTED);
+      expect(priv.iceRestartAttempts).toBe(0);
+      mgr.endCall();
+    } finally {
+      (globalThis as Record<string, unknown>)["RTCPeerConnection"] = origPC;
+      (globalThis as Record<string, unknown>)["RTCSessionDescription"] =
+        origDesc;
+    }
+  });
 });
