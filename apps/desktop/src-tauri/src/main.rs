@@ -153,6 +153,8 @@ fn window_alert_incoming_call(app: AppHandle) -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             // Setup SQLite Database in OS AppData directory
             let app_dir = app

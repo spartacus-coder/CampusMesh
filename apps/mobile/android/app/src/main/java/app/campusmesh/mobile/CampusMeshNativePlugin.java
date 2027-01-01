@@ -33,6 +33,15 @@ import java.net.InetSocketAddress;
 import java.net.MulticastSocket;
 import java.net.ServerSocket;
 import java.net.Socket;
+import android.net.Uri;
+import android.provider.Settings;
+import androidx.core.content.FileProvider;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
 import java.util.List;
 
 @CapacitorPlugin(name = "CampusMeshNative")
@@ -577,6 +586,129 @@ public class CampusMeshNativePlugin extends Plugin {
             bleMeshManager.sendMessage(deviceAddress, message);
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void isInstalledFromFdroid(PluginCall call) {
+        try {
+            Context context = getContext();
+            String pkg = context.getPackageName();
+            String installer = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                installer = context.getPackageManager()
+                    .getInstallSourceInfo(pkg)
+                    .getInstallingPackageName();
+            } else {
+                installer = context.getPackageManager().getInstallerPackageName(pkg);
+            }
+            boolean isFdroid = installer != null && (
+                installer.equals("org.fdroid.fdroid") ||
+                installer.equals("org.fdroid.basic") ||
+                installer.contains("fdroid")
+            );
+            JSObject ret = new JSObject();
+            ret.put("isFdroid", isFdroid);
+            ret.put("installer", installer == null ? "" : installer);
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("isFdroid", false);
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void downloadAndInstallApk(PluginCall call) {
+        String apkUrl = call.getString("url", "");
+        String expectedSha256 = call.getString("sha256", "");
+        if (apkUrl == null || !apkUrl.startsWith("https://") || expectedSha256 == null || expectedSha256.length() != 64) {
+            JSObject ret = new JSObject();
+            ret.put("status", "error");
+            call.resolve(ret);
+            return;
+        }
+
+        Context context = getContext();
+        // Android 8+ requires explicit "Install unknown apps" permission
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent settingsIntent = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + context.getPackageName())
+                );
+                settingsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(settingsIntent);
+            } catch (Exception ignored) {
+                // User will navigate manually
+            }
+            JSObject ret = new JSObject();
+            ret.put("status", "needs_permission");
+            call.resolve(ret);
+            return;
+        }
+
+        new Thread(() -> {
+            File targetApk = new File(context.getCacheDir(), "campusmesh-update.apk");
+            try {
+                URL url = new URL(apkUrl);
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(60000);
+                conn.setInstanceFollowRedirects(true);
+                conn.connect();
+
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(targetApk)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        digest.update(buf, 0, n);
+                        out.write(buf, 0, n);
+                    }
+                }
+                conn.disconnect();
+
+                byte[] hash = digest.digest();
+                StringBuilder hex = new StringBuilder(64);
+                for (byte b : hash) {
+                    hex.append(String.format("%02x", b));
+                }
+                if (!hex.toString().equalsIgnoreCase(expectedSha256)) {
+                    // Reject and delete tampered APK immediately
+                    //noinspection ResultOfMethodCallIgnored
+                    targetApk.delete();
+                    JSObject ret = new JSObject();
+                    ret.put("status", "sha256_mismatch");
+                    call.resolve(ret);
+                    return;
+                }
+
+                Uri contentUri = FileProvider.getUriForFile(
+                    context,
+                    context.getPackageName() + ".fileprovider",
+                    targetApk
+                );
+                Intent installIntent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+                installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(installIntent);
+
+                JSObject ret = new JSObject();
+                ret.put("status", "started");
+                call.resolve(ret);
+            } catch (Exception e) {
+                if (targetApk.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    targetApk.delete();
+                }
+                JSObject ret = new JSObject();
+                ret.put("status", "error");
+                ret.put("message", e.getMessage());
+                call.resolve(ret);
+            }
+        }).start();
     }
 
     private void createMessageNotificationChannel(Context context) {
