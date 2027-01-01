@@ -912,7 +912,7 @@ export const useNetworkStore = defineStore("network", () => {
       signalingClient = new SignalingClient({
         serverUrl:
           import.meta.env.VITE_SIGNALING_URL ||
-          "wss://campusmesh-signaling.chandragupt989.workers.dev",
+          "wss://campusmesh-signaling-v2.chandragupt989.workers.dev",
       });
       signalingClient.onStateChange = (state) => {
         signalingState.value = state;

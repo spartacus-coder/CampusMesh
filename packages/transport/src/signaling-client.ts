@@ -96,7 +96,7 @@ export class SignalingClient {
     this.setState(SignalingState.CONNECTING);
 
     const defaultSignaling =
-      "wss://campusmesh-signaling.chandragupt989.workers.dev";
+      "wss://campusmesh-signaling-v2.chandragupt989.workers.dev";
     const baseUrl =
       customUrl ||
       this.options.serverUrl ||

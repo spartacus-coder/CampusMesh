@@ -270,6 +270,7 @@ describe("CallSessionManager WebRTC Calling Suite", () => {
     class MockPC {
       connectionState = "connected";
       iceConnectionState = "connected";
+      signalingState = "have-local-offer";
       localDescription: { type: string; sdp: string } | null = null;
       remoteDescription: { type: string; sdp: string } | null = null;
       onicecandidate: unknown = null;
@@ -347,6 +348,21 @@ describe("CallSessionManager WebRTC Calling Suite", () => {
       });
       expect(mgr.getState()).toBe(CallState.CONNECTED);
       expect(priv.iceRestartAttempts).toBe(0);
+
+      // 3. Stale renegotiation answer when signalingState !== "have-local-offer" must be ignored
+      priv.state = CallState.RECONNECTING;
+      priv.peerConnection.signalingState = "stable";
+      await mgr.handleIncomingSignal({
+        type: "call_renegotiate",
+        callId,
+        callType: "AUDIO",
+        callerFingerprint: "fp-bob",
+        recipientFingerprint: "fp-alice",
+        sdpType: "answer",
+        sdp: "v=0\r\n",
+        seq: 11,
+      });
+      expect(mgr.getState()).toBe(CallState.RECONNECTING);
       mgr.endCall();
     } finally {
       (globalThis as Record<string, unknown>)["RTCPeerConnection"] = origPC;

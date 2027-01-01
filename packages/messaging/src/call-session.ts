@@ -1090,6 +1090,12 @@ export class CallSessionManager {
                 sdp: pc.localDescription?.sdp,
               });
             } else if (signal.sdpType === "answer") {
+              if (pc.signalingState !== "have-local-offer") {
+                this.logger.debug(
+                  `Ignoring stale renegotiation answer in signalingState=${pc.signalingState}`,
+                );
+                return;
+              }
               await pc.setRemoteDescription(
                 new RTCSessionDescription({ type: "answer", sdp: signal.sdp }),
               );
