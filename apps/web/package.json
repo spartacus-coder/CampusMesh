@@ -25,6 +25,8 @@
     "@campusmesh/storage": "workspace:*",
     "@campusmesh/transport": "workspace:*",
     "@campusmesh/ui": "workspace:*",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "clsx": "^2.1.1",
     "html5-qrcode": "^2.3.8",
     "lucide-vue-next": "^1.0.0",

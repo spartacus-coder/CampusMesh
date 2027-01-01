@@ -257,6 +257,42 @@ const webAppUrl = "https://campusmesh.pages.dev";
             </div>
           </div>
 
+          <!-- macOS Card (unsigned, not notarized) -->
+          <div
+            class="border border-border bg-surface rounded-2xl p-5 flex flex-col justify-between gap-4 hover:border-primary/50 transition-colors"
+          >
+            <div class="flex flex-col gap-3">
+              <div class="flex items-center justify-between">
+                <div class="p-2.5 rounded-xl bg-surfaceSubtle text-primary">
+                  <Monitor class="h-6 w-6" />
+                </div>
+                <Badge variant="outline">macOS</Badge>
+              </div>
+              <h3 class="text-lg font-bold">macOS (.dmg)</h3>
+              <p class="text-xs text-textSecondary leading-relaxed">
+                Apple Silicon & Intel builds (unsigned / not notarized — zero
+                Apple Developer Program fee).
+              </p>
+              <p
+                class="text-[11px] text-amber-500 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2 leading-snug"
+              >
+                <strong>First launch:</strong> Right-click CampusMesh.app →
+                <strong>Open</strong> to bypass Gatekeeper warning.
+              </p>
+            </div>
+            <div class="flex flex-col gap-2 pt-2">
+              <a
+                :href="githubReleaseUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="flex items-center justify-center gap-2 bg-primary/10 hover:bg-primary text-primary hover:text-white px-4 py-2.5 rounded-xl font-medium text-xs transition-colors"
+              >
+                <Download class="h-4 w-4" />
+                macOS Releases (ARM64 / x64)
+              </a>
+            </div>
+          </div>
+
           <!-- Web PWA Card -->
           <div
             class="border border-border bg-surface rounded-2xl p-5 flex flex-col justify-between gap-4 hover:border-primary/50 transition-colors"

@@ -1,14 +1,25 @@
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { VitePWA } from "vite-plugin-pwa";
+import fs from "fs";
 import path from "path";
+
+const rootPkg = JSON.parse(
+  fs.readFileSync(
+    path.resolve(import.meta.dirname, "../../package.json"),
+    "utf-8",
+  ),
+) as { version: string };
 
 export default defineConfig({
   base: "./",
+  define: {
+    "import.meta.env.VITE_APP_VERSION": JSON.stringify(rootPkg.version),
+  },
   plugins: [
     vue(),
     VitePWA({
-      registerType: "autoUpdate",
+      registerType: "prompt",
       includeAssets: ["favicon.ico", "apple-touch-icon.png", "masked-icon.svg"],
       manifest: {
         name: "CampusMesh",

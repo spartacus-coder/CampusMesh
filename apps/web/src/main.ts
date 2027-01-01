@@ -5,7 +5,12 @@ import App from "./App.vue";
 import "@campusmesh/ui/styles/theme.css";
 import "./style.css";
 
-// PWA auto-update registration (Web only — disabled in native Tauri/Capacitor to prevent stale caching)
+const app = createApp(App);
+const pinia = createPinia();
+app.use(pinia);
+app.use(router);
+
+// PWA prompt-mode update registration (Web only — disabled in native Tauri/Capacitor)
 if (typeof window !== "undefined") {
   const isNative = Boolean(
     (window as unknown as { __TAURI_INTERNALS__?: unknown })
@@ -13,7 +18,9 @@ if (typeof window !== "undefined") {
     (window as unknown as { __TAURI__?: unknown }).__TAURI__ ||
     window.location.origin.includes("tauri.localhost") ||
     (
-      window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }
+      window as unknown as {
+        Capacitor?: { isNativePlatform?: () => boolean };
+      }
     ).Capacitor?.isNativePlatform?.(),
   );
 
@@ -33,14 +40,17 @@ if (typeof window !== "undefined") {
       }
     }
   } else {
-    import("virtual:pwa-register").then(({ registerSW }) => {
-      registerSW({ immediate: true });
+    void import("./stores/update").then(({ useUpdateStore }) => {
+      void import("virtual:pwa-register").then(({ registerSW }) => {
+        const updateSW = registerSW({
+          immediate: true,
+          onNeedRefresh() {
+            useUpdateStore(pinia).registerPwaPrompt(updateSW);
+          },
+        });
+      });
     });
   }
 }
-
-const app = createApp(App);
-app.use(createPinia());
-app.use(router);
 
 app.mount("#app");

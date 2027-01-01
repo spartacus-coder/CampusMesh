@@ -108,6 +108,11 @@ interface CampusMeshNativePluginApi {
     deviceAddress: string;
     message: string;
   }) => Promise<unknown>;
+  isInstalledFromFdroid?: () => Promise<{ isFdroid: boolean }>;
+  downloadAndInstallApk?: (options: {
+    url: string;
+    sha256: string;
+  }) => Promise<{ status: string }>;
   addListener?: (
     eventName: string,
     listenerFunc: (data: never) => void,
@@ -942,5 +947,40 @@ export const nativeService = {
       });
     }
     return null;
+  },
+
+  // === Android In-App Updater ===
+  async isInstalledFromFdroid(): Promise<boolean> {
+    if (!this.isAndroid) return false;
+    try {
+      const plugin = getCampusMeshPlugin();
+      if (!plugin?.isInstalledFromFdroid) return false;
+      const res = await plugin.isInstalledFromFdroid();
+      return Boolean(res?.isFdroid);
+    } catch {
+      return false;
+    }
+  },
+
+  async downloadAndInstallApk(
+    url: string,
+    sha256: string,
+  ): Promise<"started" | "needs_permission" | "sha256_mismatch" | "error"> {
+    if (!this.isAndroid) return "error";
+    try {
+      const plugin = getCampusMeshPlugin();
+      if (!plugin?.downloadAndInstallApk) return "error";
+      const res = await plugin.downloadAndInstallApk({ url, sha256 });
+      if (
+        res?.status === "started" ||
+        res?.status === "needs_permission" ||
+        res?.status === "sha256_mismatch"
+      ) {
+        return res.status;
+      }
+      return "error";
+    } catch {
+      return "error";
+    }
   },
 };

@@ -4,6 +4,7 @@ import { useThemeStore } from "../stores/theme";
 import { useIdentityStore } from "../stores/identity";
 import { useNetworkStore } from "../stores/network";
 import { useCallStore } from "../stores/call";
+import { useUpdateStore, APP_VERSION } from "../stores/update";
 import { nativeService } from "../services/native";
 import {
   Shield,
@@ -30,6 +31,7 @@ const themeStore = useThemeStore();
 const identityStore = useIdentityStore();
 const networkStore = useNetworkStore();
 const callStore = useCallStore();
+const updateStore = useUpdateStore();
 
 const customIceJson = ref(JSON.stringify(callStore.iceServers, null, 2));
 const iceSaveMessage = ref<string | null>(null);
@@ -637,22 +639,45 @@ async function handleExportBackup() {
             </p>
           </div>
         </div>
-        <Badge variant="outline">v1.0.6</Badge>
+        <Badge variant="outline">v{{ APP_VERSION }}</Badge>
       </div>
-      <div class="flex items-center justify-between pt-2">
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
         <span class="text-xs text-textSecondary">
-          Automated builds enabled for Web, Desktop (.exe), and Android (.apk)
+          Automated builds for Windows, macOS, Android, and Web PWA
         </span>
-        <a
-          href="https://github.com/spartacus-coder/CampusMesh/releases/latest"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="inline-flex items-center gap-1.5 text-xs text-primary hover:text-primaryHover font-medium transition-colors"
-        >
-          <span>Latest Release</span>
-          <ExternalLink class="h-3.5 w-3.5" />
-        </a>
+        <div class="flex items-center gap-3">
+          <Button
+            size="sm"
+            variant="outline"
+            :disabled="updateStore.isChecking"
+            @click="updateStore.checkForUpdates(true)"
+          >
+            <RefreshCw
+              class="h-3.5 w-3.5 mr-1.5"
+              :class="{ 'animate-spin': updateStore.isChecking }"
+            />
+            {{ updateStore.isChecking ? "Checking…" : "Check for updates" }}
+          </Button>
+          <a
+            href="https://github.com/spartacus-coder/CampusMesh/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1.5 text-xs text-primary hover:text-primaryHover font-medium transition-colors"
+          >
+            <span>Latest Release</span>
+            <ExternalLink class="h-3.5 w-3.5" />
+          </a>
+        </div>
       </div>
+      <p
+        v-if="updateStore.statusMessage"
+        class="text-xs text-textSecondary pt-1"
+      >
+        {{ updateStore.statusMessage }}
+      </p>
+      <p v-if="updateStore.error" class="text-xs text-red-400 pt-1">
+        {{ updateStore.error }}
+      </p>
     </section>
 
     <IdentityCardModal v-if="showQrModal" @close="showQrModal = false" />

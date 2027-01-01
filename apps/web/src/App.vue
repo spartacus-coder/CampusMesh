@@ -6,8 +6,10 @@ import { useIdentityStore } from "./stores/identity";
 import { useChatStore } from "./stores/chat";
 import { useCallStore } from "./stores/call";
 import { useContactsStore } from "./stores/contacts";
+import { useUpdateStore } from "./stores/update";
 import AppShell from "./layouts/AppShell.vue";
 import IdentityModal from "./components/IdentityModal.vue";
+import UpdateDialog from "./components/UpdateDialog.vue";
 import { nativeService } from "./services/native";
 import { initCallAudioUnlock } from "./services/ringtone";
 
@@ -17,6 +19,7 @@ const identityStore = useIdentityStore();
 const chatStore = useChatStore();
 const callStore = useCallStore();
 const contactsStore = useContactsStore();
+const updateStore = useUpdateStore();
 
 watch(
   () =>
@@ -61,6 +64,7 @@ onMounted(async () => {
   } catch (err) {
     console.warn("[App] Chat conversations init failed:", err);
   }
+  updateStore.startPeriodicChecks();
 });
 </script>
 
@@ -70,5 +74,6 @@ onMounted(async () => {
     <IdentityModal
       v-if="!identityStore.isUnlocked || identityStore.mnemonicBackupPhrase"
     />
+    <UpdateDialog />
   </div>
 </template>
