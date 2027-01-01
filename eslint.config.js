@@ -28,7 +28,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["apps/desktop/swarm-sidecar/**/*.mjs"],
+    files: ["apps/desktop/swarm-sidecar/**/*.mjs", "scripts/**/*.mjs"],
     languageOptions: {
       globals: {
         Buffer: "readonly",

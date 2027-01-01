@@ -63,3 +63,11 @@ How*.md
 Video*.md 
 scratch/
 *.bak
+
+# Signing keys & keystores (NEVER commit)
+*.key
+*.jks
+*.keystore
+tauri-updater.key
+campusmesh-release.jks
+
