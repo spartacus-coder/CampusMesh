@@ -1,527 +1,315 @@
-import { test, expect, type Page, type BrowserContext } from "@playwright/test";
+import {
+  test,
+  expect,
+  type Browser,
+  type BrowserContext,
+  type Page,
+} from "@playwright/test";
 
 /**
- * Two-context Playwright WebRTC Calling E2E Suite
- *
- * Uses Chromium fake media flags (--use-fake-ui-for-media-stream, --use-fake-device-for-media-stream)
- * and a deterministic in-test signaling bridge between two isolated browser contexts.
- * Verifies:
- * 1. Audio call connects and remote audio track is live.
- * 2. Video call connects and remote <video> receives decoded frames (videoWidth > 0).
- * 3. Hang-up ends the call cleanly on both sides.
- * 4. Reject transitions both peers to rejected/ended.
- * 5. No-answer timeout triggers on the caller when the callee ignores the offer.
+ * Drives CampusMesh's REAL CallSessionManager (imported from @campusmesh/messaging
+ * via Vite at http://localhost:4173/e2e/harness/index.html) inside two isolated
+ * Chromium browser contexts using fake media flags.
  */
 
-interface SignalEnvelope {
-  type: "offer" | "ringing" | "answer" | "ice" | "reject" | "hangup";
-  callId: string;
-  callType: "AUDIO" | "VIDEO";
-  from: string;
-  to: string;
-  sdp?: string;
-  candidate?: RTCIceCandidateInit;
+const FP = {
+  A: "a".repeat(64),
+  B: "b".repeat(64),
+};
+
+interface PeerHandle {
+  name: "A" | "B";
+  ctx: BrowserContext;
+  page: Page;
 }
 
-async function mountPeerHarness(
-  page: Page,
-  peerId: string,
-  ringTimeoutMs: number,
-  dispatch: (sig: SignalEnvelope) => Promise<void>,
-) {
-  await page.goto("/");
-  await page.exposeFunction("__cmEmitSignal", async (sig: SignalEnvelope) => {
-    await dispatch(sig);
-  });
+interface PeerOptions {
+  dropSignals?: () => boolean;
+  ringTimeoutMs?: number;
+  offerResendMs?: number;
+}
 
+async function mountPeer(
+  browser: Browser,
+  name: "A" | "B",
+  getOther: () => PeerHandle | null,
+  opts: PeerOptions = {},
+): Promise<PeerHandle> {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  await page.goto("/e2e/harness/index.html");
+  await page.exposeFunction("__sendSignal", async (sigJson: string) => {
+    if (opts.dropSignals?.()) return;
+    const other = getOther();
+    if (!other) return;
+    await other.page
+      .evaluate((raw) => {
+        return window.__mgr.handleIncomingSignal(JSON.parse(raw));
+      }, sigJson)
+      .catch(() => {});
+  });
   await page.evaluate(
-    ({ id, timeoutMs }) => {
-      const state = {
-        id,
-        remoteIdCache: "",
-        callId: null as string | null,
-        callType: "AUDIO" as "AUDIO" | "VIDEO",
-        callState: "IDLE",
-        endReason: null as string | null,
-        pc: null as RTCPeerConnection | null,
-        localStream: null as MediaStream | null,
-        remoteStream: new MediaStream(),
-        pendingIce: new Map<string, RTCIceCandidateInit[]>(),
-        ringTimer: null as number | null,
-        videoEl: null as HTMLVideoElement | null,
-        audioEl: null as HTMLAudioElement | null,
-      };
-
-      const ensureMediaEls = () => {
-        if (!state.videoEl) {
-          const v = document.createElement("video");
-          v.autoplay = true;
-          v.playsInline = true;
-          v.muted = true;
-          v.srcObject = state.remoteStream;
-          v.style.width = "160px";
-          v.style.height = "120px";
-          document.body.appendChild(v);
-          state.videoEl = v;
-        }
-        if (!state.audioEl) {
-          const a = document.createElement("audio");
-          a.autoplay = true;
-          a.srcObject = state.remoteStream;
-          document.body.appendChild(a);
-          state.audioEl = a;
-        }
-      };
-
-      const cleanup = (nextState: string, reason: string | null) => {
-        if (state.ringTimer !== null) {
-          clearTimeout(state.ringTimer);
-          state.ringTimer = null;
-        }
-        state.localStream?.getTracks().forEach((t) => t.stop());
-        state.localStream = null;
-        state.pc?.close();
-        state.pc = null;
-        state.remoteStream
-          .getTracks()
-          .forEach((t) => state.remoteStream.removeTrack(t));
-        state.callState = nextState;
-        state.endReason = reason;
-        state.callId = null;
-      };
-
-      const emit = (sig: SignalEnvelope) =>
-        (
-          window as unknown as {
-            __cmEmitSignal: (s: SignalEnvelope) => Promise<void>;
-          }
-        ).__cmEmitSignal(sig);
-
-      const createPc = (
-        remoteId: string,
-        callId: string,
-        callType: "AUDIO" | "VIDEO",
-      ) => {
-        ensureMediaEls();
-        const pc = new RTCPeerConnection({ iceServers: [] });
-        pc.onicecandidate = (ev) => {
-          if (ev.candidate) {
-            void emit({
-              type: "ice",
-              callId,
-              callType,
-              from: state.id,
-              to: remoteId,
-              candidate: ev.candidate.toJSON(),
-            });
-          }
-        };
-        pc.ontrack = (ev) => {
-          if (
-            !state.remoteStream.getTracks().some((t) => t.id === ev.track.id)
-          ) {
-            state.remoteStream.addTrack(ev.track);
-          }
-          void state.videoEl?.play().catch(() => {});
-          void state.audioEl?.play().catch(() => {});
-        };
-        const onConn = () => {
-          if (
-            pc.connectionState === "connected" ||
-            pc.iceConnectionState === "connected" ||
-            pc.iceConnectionState === "completed"
-          ) {
-            if (state.ringTimer !== null) {
-              clearTimeout(state.ringTimer);
-              state.ringTimer = null;
-            }
-            state.callState = "CONNECTED";
-          }
-        };
-        pc.onconnectionstatechange = onConn;
-        pc.oniceconnectionstatechange = onConn;
-        state.pc = pc;
-        return pc;
-      };
-
-      const api = {
-        async startCall(remoteId: string, callType: "AUDIO" | "VIDEO") {
-          const callId = `e2e_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-          state.callId = callId;
-          state.callType = callType;
-          state.callState = "OUTGOING_RINGING";
-          state.endReason = null;
-          state.localStream = await navigator.mediaDevices.getUserMedia({
-            audio: true,
-            video: callType === "VIDEO",
-          });
-          const pc = createPc(remoteId, callId, callType);
-          for (const t of state.localStream.getTracks()) {
-            pc.addTrack(t, state.localStream);
-          }
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          await emit({
-            type: "offer",
-            callId,
-            callType,
-            from: state.id,
-            to: remoteId,
-            sdp: pc.localDescription?.sdp || offer.sdp,
-          });
-          state.ringTimer = window.setTimeout(() => {
-            if (
-              state.callState === "OUTGOING_RINGING" &&
-              state.callId === callId
-            ) {
-              cleanup("ENDED", "no_answer");
-            }
-          }, timeoutMs);
-          return callId;
-        },
-        async acceptCall(callId: string) {
-          if (
-            state.callState !== "INCOMING_RINGING" ||
-            state.callId !== callId
-          ) {
-            throw new Error("No incoming call");
-          }
-          state.callState = "CONNECTING";
-          const pc = state.pc!;
-          state.localStream = await navigator.mediaDevices.getUserMedia({
-            audio: true,
-            video: state.callType === "VIDEO",
-          });
-          for (const t of state.localStream.getTracks()) {
-            pc.addTrack(t, state.localStream);
-          }
-          const queued = state.pendingIce.get(callId) ?? [];
-          for (const c of queued) {
-            await pc.addIceCandidate(new RTCIceCandidate(c));
-          }
-          state.pendingIce.delete(callId);
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          await emit({
-            type: "answer",
-            callId,
-            callType: state.callType,
-            from: state.id,
-            to: state.remoteIdCache,
-            sdp: pc.localDescription?.sdp || answer.sdp,
-          });
-        },
-        async rejectCall(callId: string) {
-          await emit({
-            type: "reject",
-            callId,
-            callType: state.callType,
-            from: state.id,
-            to: state.remoteIdCache,
-          });
-          cleanup("REJECTED", "rejected");
-        },
-        async hangUp() {
-          if (state.callId) {
-            await emit({
-              type: "hangup",
-              callId: state.callId,
-              callType: state.callType,
-              from: state.id,
-              to: state.remoteIdCache,
-            });
-          }
-          cleanup("ENDED", "local_hangup");
-        },
-        async onSignal(sig: SignalEnvelope) {
-          if (sig.type === "offer") {
-            state.callId = sig.callId;
-            state.callType = sig.callType;
-            state.remoteIdCache = sig.from;
-            state.callState = "INCOMING_RINGING";
-            const pc = createPc(sig.from, sig.callId, sig.callType);
-            await pc.setRemoteDescription({ type: "offer", sdp: sig.sdp });
-            await emit({
-              type: "ringing",
-              callId: sig.callId,
-              callType: sig.callType,
-              from: state.id,
-              to: sig.from,
-            });
-          } else if (sig.type === "ringing") {
-            state.remoteIdCache = sig.from;
-          } else if (
-            sig.type === "answer" &&
-            state.pc &&
-            state.callId === sig.callId
-          ) {
-            state.remoteIdCache = sig.from;
-            state.callState = "CONNECTING";
-            await state.pc.setRemoteDescription({
-              type: "answer",
-              sdp: sig.sdp,
-            });
-            const queued = state.pendingIce.get(sig.callId) ?? [];
-            for (const c of queued) {
-              await state.pc.addIceCandidate(new RTCIceCandidate(c));
-            }
-            state.pendingIce.delete(sig.callId);
-          } else if (sig.type === "ice" && sig.candidate) {
-            if (
-              state.pc &&
-              state.pc.remoteDescription &&
-              state.callId === sig.callId
-            ) {
-              await state.pc.addIceCandidate(
-                new RTCIceCandidate(sig.candidate),
-              );
-            } else {
-              const q = state.pendingIce.get(sig.callId) ?? [];
-              q.push(sig.candidate);
-              state.pendingIce.set(sig.callId, q);
-            }
-          } else if (sig.type === "reject" && state.callId === sig.callId) {
-            cleanup("REJECTED", "rejected");
-          } else if (sig.type === "hangup" && state.callId === sig.callId) {
-            cleanup("ENDED", "remote_hangup");
-          }
-        },
-        snapshot() {
-          const audioTracks = state.remoteStream.getAudioTracks();
-          const videoTracks = state.remoteStream.getVideoTracks();
-          return {
-            callState: state.callState,
-            endReason: state.endReason,
-            callId: state.callId,
-            remoteAudioLive: audioTracks.some((t) => t.readyState === "live"),
-            remoteVideoLive: videoTracks.some((t) => t.readyState === "live"),
-            videoWidth: state.videoEl?.videoWidth ?? 0,
-            videoHeight: state.videoEl?.videoHeight ?? 0,
-          };
-        },
-      };
-
-      (window as unknown as { __cmPeer: typeof api }).__cmPeer = api;
+    ({ fp, displayName, ringTimeoutMs, offerResendMs }) => {
+      window.__mountCampusMeshPeer({
+        localFingerprint: fp,
+        localDisplayName: displayName,
+        ...(ringTimeoutMs !== undefined ? { ringTimeoutMs } : {}),
+        ...(offerResendMs !== undefined ? { offerResendMs } : {}),
+      });
     },
-    { id: peerId, timeoutMs: ringTimeoutMs },
+    {
+      fp: FP[name],
+      displayName: `Peer-${name}`,
+      ringTimeoutMs: opts.ringTimeoutMs,
+      offerResendMs: opts.offerResendMs,
+    },
   );
+  return { name, ctx, page };
 }
 
-async function setupPair(
-  browser: { newContext: () => Promise<BrowserContext> },
-  ringTimeoutMs = 15_000,
+async function createPair(
+  browser: Browser,
+  opts: { A?: PeerOptions; B?: PeerOptions } = {},
 ) {
-  const ctxA = await browser.newContext();
-  const ctxB = await browser.newContext();
-  const pageA = await ctxA.newPage();
-  const pageB = await ctxB.newPage();
-
-  const dispatch = async (sig: SignalEnvelope) => {
-    const target = sig.to === "alice" ? pageA : pageB;
-    await target.evaluate((s) => {
-      return (
-        window as unknown as {
-          __cmPeer: { onSignal: (x: SignalEnvelope) => Promise<void> };
-        }
-      ).__cmPeer.onSignal(s);
-    }, sig);
+  let peerA: PeerHandle | null = null;
+  let peerB: PeerHandle | null = null;
+  peerA = await mountPeer(browser, "A", () => peerB, opts.A);
+  peerB = await mountPeer(browser, "B", () => peerA, opts.B);
+  return {
+    A: peerA,
+    B: peerB,
+    async close() {
+      await peerA?.ctx.close();
+      await peerB?.ctx.close();
+    },
   };
-
-  await mountPeerHarness(pageA, "alice", ringTimeoutMs, dispatch);
-  await mountPeerHarness(pageB, "bob", ringTimeoutMs, dispatch);
-
-  return { ctxA, ctxB, pageA, pageB };
 }
 
-const getSnap = (page: Page) =>
-  page.evaluate(() =>
-    (
-      window as unknown as {
-        __cmPeer: {
-          snapshot: () => {
-            callState: string;
-            endReason: string | null;
-            callId: string | null;
-            remoteAudioLive: boolean;
-            remoteVideoLive: boolean;
-            videoWidth: number;
-            videoHeight: number;
-          };
-        };
+const getSnap = (peer: PeerHandle) =>
+  peer.page.evaluate(() => window.__peerSnapshot());
+
+test.describe("Real CallSessionManager Two-Context WebRTC E2E", () => {
+  test("audio call connects with live remote audio both ways and hangs up cleanly", async ({
+    browser,
+  }) => {
+    const pair = await createPair(browser);
+    try {
+      await pair.A.page.evaluate(
+        (fp) => void window.__mgr.initiateCall(fp, "AUDIO"),
+        FP.B,
+      );
+      await expect
+        .poll(async () => (await getSnap(pair.B)).st)
+        .toBe("INCOMING_RINGING");
+
+      await pair.B.page.evaluate(
+        () => void window.__mgr.acceptCall(window.__mgr.getActiveCallId()!),
+      );
+      await expect
+        .poll(async () => (await getSnap(pair.A)).st)
+        .toBe("CONNECTED");
+      await expect
+        .poll(async () => (await getSnap(pair.B)).st)
+        .toBe("CONNECTED");
+
+      await expect
+        .poll(async () =>
+          (await getSnap(pair.A)).tracks.some((t) =>
+            t.startsWith("audio:live"),
+          ),
+        )
+        .toBe(true);
+      await expect
+        .poll(async () =>
+          (await getSnap(pair.B)).tracks.some((t) =>
+            t.startsWith("audio:live"),
+          ),
+        )
+        .toBe(true);
+
+      await pair.A.page.evaluate(() => window.__mgr.endCall());
+      await expect.poll(async () => (await getSnap(pair.B)).st).toBe("ENDED");
+      expect((await getSnap(pair.B)).reason).toBe("remote_hangup");
+    } finally {
+      await pair.close();
+    }
+  });
+
+  test("video call delivers decoded remote frames (videoWidth > 0) both ways", async ({
+    browser,
+  }) => {
+    const pair = await createPair(browser);
+    try {
+      await pair.A.page.evaluate(
+        (fp) => void window.__mgr.initiateCall(fp, "VIDEO"),
+        FP.B,
+      );
+      await expect
+        .poll(async () => (await getSnap(pair.B)).st)
+        .toBe("INCOMING_RINGING");
+      await pair.B.page.evaluate(
+        () => void window.__mgr.acceptCall(window.__mgr.getActiveCallId()!),
+      );
+      await expect
+        .poll(async () => (await getSnap(pair.A)).st)
+        .toBe("CONNECTED");
+      await expect
+        .poll(async () => (await getSnap(pair.B)).st)
+        .toBe("CONNECTED");
+      await expect
+        .poll(async () => (await getSnap(pair.A)).videoWidth)
+        .toBeGreaterThan(0);
+      await expect
+        .poll(async () => (await getSnap(pair.B)).videoWidth)
+        .toBeGreaterThan(0);
+    } finally {
+      await pair.close();
+    }
+  });
+
+  test("reject notifies caller with REJECTED", async ({ browser }) => {
+    const pair = await createPair(browser);
+    try {
+      await pair.A.page.evaluate(
+        (fp) => void window.__mgr.initiateCall(fp, "AUDIO"),
+        FP.B,
+      );
+      await expect
+        .poll(async () => (await getSnap(pair.B)).st)
+        .toBe("INCOMING_RINGING");
+      await pair.B.page.evaluate(() =>
+        window.__mgr.rejectCall(window.__mgr.getActiveCallId()!),
+      );
+      await expect
+        .poll(async () => (await getSnap(pair.A)).st)
+        .toBe("REJECTED");
+      expect((await getSnap(pair.A)).reason).toBe("rejected");
+    } finally {
+      await pair.close();
+    }
+  });
+
+  test("glare: simultaneous calls resolve to one connected call", async ({
+    browser,
+  }) => {
+    const pair = await createPair(browser);
+    try {
+      await Promise.all([
+        pair.A.page.evaluate(
+          (fp) => void window.__mgr.initiateCall(fp, "AUDIO"),
+          FP.B,
+        ),
+        pair.B.page.evaluate(
+          (fp) => void window.__mgr.initiateCall(fp, "AUDIO"),
+          FP.A,
+        ),
+      ]);
+
+      await expect
+        .poll(async () => {
+          const sa = (await getSnap(pair.A)).st;
+          const sb = (await getSnap(pair.B)).st;
+          return sa === "INCOMING_RINGING" || sb === "INCOMING_RINGING";
+        })
+        .toBe(true);
+
+      for (const peer of [pair.A, pair.B]) {
+        const snap = await getSnap(peer);
+        if (snap.st === "INCOMING_RINGING") {
+          await peer.page.evaluate(
+            () => void window.__mgr.acceptCall(window.__mgr.getActiveCallId()!),
+          );
+        }
       }
-    ).__cmPeer.snapshot(),
-  );
-
-test.describe("Two-Context WebRTC Calling E2E", () => {
-  test("audio call connects with live remote audio track and hangs up cleanly on both sides", async ({
-    browser,
-  }) => {
-    const { ctxA, ctxB, pageA, pageB } = await setupPair(browser);
-    try {
-      const callId = await pageA.evaluate(() =>
-        (
-          window as unknown as {
-            __cmPeer: {
-              startCall: (to: string, t: "AUDIO" | "VIDEO") => Promise<string>;
-            };
-          }
-        ).__cmPeer.startCall("bob", "AUDIO"),
-      );
 
       await expect
-        .poll(async () => (await getSnap(pageB)).callState)
-        .toBe("INCOMING_RINGING");
-
-      await pageB.evaluate(
-        (id) =>
-          (
-            window as unknown as {
-              __cmPeer: { acceptCall: (c: string) => Promise<void> };
-            }
-          ).__cmPeer.acceptCall(id),
-        callId,
-      );
-
-      await expect
-        .poll(async () => (await getSnap(pageA)).callState)
+        .poll(async () => (await getSnap(pair.A)).st)
         .toBe("CONNECTED");
       await expect
-        .poll(async () => (await getSnap(pageB)).callState)
+        .poll(async () => (await getSnap(pair.B)).st)
         .toBe("CONNECTED");
-      await expect
-        .poll(async () => (await getSnap(pageA)).remoteAudioLive)
-        .toBe(true);
-      await expect
-        .poll(async () => (await getSnap(pageB)).remoteAudioLive)
-        .toBe(true);
-
-      await pageA.evaluate(() =>
-        (
-          window as unknown as {
-            __cmPeer: { hangUp: () => Promise<void> };
-          }
-        ).__cmPeer.hangUp(),
-      );
-
-      await expect
-        .poll(async () => (await getSnap(pageA)).callState)
-        .toBe("ENDED");
-      await expect
-        .poll(async () => (await getSnap(pageB)).callState)
-        .toBe("ENDED");
-      expect((await getSnap(pageB)).endReason).toBe("remote_hangup");
     } finally {
-      await ctxA.close();
-      await ctxB.close();
+      await pair.close();
     }
   });
 
-  test("video call delivers decoded remote video frames (videoWidth > 0)", async ({
+  test("lost first offer: resent offer still rings callee", async ({
     browser,
   }) => {
-    const { ctxA, ctxB, pageA, pageB } = await setupPair(browser);
+    let drops = 1;
+    const pair = await createPair(browser, {
+      A: {
+        dropSignals: () => drops-- > 0,
+        offerResendMs: 1200,
+      },
+    });
     try {
-      const callId = await pageA.evaluate(() =>
-        (
-          window as unknown as {
-            __cmPeer: {
-              startCall: (to: string, t: "AUDIO" | "VIDEO") => Promise<string>;
-            };
-          }
-        ).__cmPeer.startCall("bob", "VIDEO"),
+      await pair.A.page.evaluate(
+        (fp) => void window.__mgr.initiateCall(fp, "AUDIO"),
+        FP.B,
       );
-
       await expect
-        .poll(async () => (await getSnap(pageB)).callState)
+        .poll(async () => (await getSnap(pair.B)).st, { timeout: 10_000 })
         .toBe("INCOMING_RINGING");
-      await pageB.evaluate(
-        (id) =>
-          (
-            window as unknown as {
-              __cmPeer: { acceptCall: (c: string) => Promise<void> };
-            }
-          ).__cmPeer.acceptCall(id),
-        callId,
-      );
-
-      await expect
-        .poll(async () => (await getSnap(pageA)).callState)
-        .toBe("CONNECTED");
-      await expect
-        .poll(async () => (await getSnap(pageB)).callState)
-        .toBe("CONNECTED");
-      await expect
-        .poll(async () => (await getSnap(pageA)).videoWidth)
-        .toBeGreaterThan(0);
-      await expect
-        .poll(async () => (await getSnap(pageB)).videoWidth)
-        .toBeGreaterThan(0);
     } finally {
-      await ctxA.close();
-      await ctxB.close();
+      await pair.close();
     }
   });
 
-  test("reject ends call cleanly on both sides", async ({ browser }) => {
-    const { ctxA, ctxB, pageA, pageB } = await setupPair(browser);
+  test("ICE restart on healthy link stays/returns to CONNECTED", async ({
+    browser,
+  }) => {
+    const pair = await createPair(browser);
     try {
-      const callId = await pageA.evaluate(() =>
-        (
-          window as unknown as {
-            __cmPeer: {
-              startCall: (to: string, t: "AUDIO" | "VIDEO") => Promise<string>;
-            };
-          }
-        ).__cmPeer.startCall("bob", "AUDIO"),
+      await pair.A.page.evaluate(
+        (fp) => void window.__mgr.initiateCall(fp, "AUDIO"),
+        FP.B,
       );
       await expect
-        .poll(async () => (await getSnap(pageB)).callState)
+        .poll(async () => (await getSnap(pair.B)).st)
         .toBe("INCOMING_RINGING");
-
-      await pageB.evaluate(
-        (id) =>
-          (
-            window as unknown as {
-              __cmPeer: { rejectCall: (c: string) => Promise<void> };
-            }
-          ).__cmPeer.rejectCall(id),
-        callId,
+      await pair.B.page.evaluate(
+        () => void window.__mgr.acceptCall(window.__mgr.getActiveCallId()!),
       );
+      await expect
+        .poll(async () => (await getSnap(pair.A)).st)
+        .toBe("CONNECTED");
+      await expect
+        .poll(async () => (await getSnap(pair.B)).st)
+        .toBe("CONNECTED");
 
-      await expect
-        .poll(async () => (await getSnap(pageA)).callState)
-        .toBe("REJECTED");
-      await expect
-        .poll(async () => (await getSnap(pageB)).callState)
-        .toBe("REJECTED");
+      // Trigger ICE restart on healthy connection
+      await pair.A.page.evaluate(() => window.__mgr.triggerNetworkRecovery());
+      await pair.A.page.waitForTimeout(2500);
+
+      const sa = await getSnap(pair.A);
+      const sb = await getSnap(pair.B);
+      expect(sa.st).toBe("CONNECTED");
+      expect(sb.st).toBe("CONNECTED");
+      expect(sa.states).not.toContain("RECONNECTING");
     } finally {
-      await ctxA.close();
-      await ctxB.close();
+      await pair.close();
     }
   });
 
   test("no-answer timeout ends caller with no_answer", async ({ browser }) => {
-    const { ctxA, ctxB, pageA, pageB } = await setupPair(browser, 1500);
+    const pair = await createPair(browser, {
+      A: { ringTimeoutMs: 2500, offerResendMs: 1000 },
+    });
     try {
-      await pageA.evaluate(() =>
-        (
-          window as unknown as {
-            __cmPeer: {
-              startCall: (to: string, t: "AUDIO" | "VIDEO") => Promise<string>;
-            };
-          }
-        ).__cmPeer.startCall("bob", "AUDIO"),
+      await pair.A.page.evaluate(
+        (fp) => void window.__mgr.initiateCall(fp, "AUDIO"),
+        FP.B,
       );
       await expect
-        .poll(async () => (await getSnap(pageB)).callState)
+        .poll(async () => (await getSnap(pair.B)).st)
         .toBe("INCOMING_RINGING");
       await expect
-        .poll(async () => (await getSnap(pageA)).callState, { timeout: 5000 })
+        .poll(async () => (await getSnap(pair.A)).st, { timeout: 8000 })
         .toBe("ENDED");
-      expect((await getSnap(pageA)).endReason).toBe("no_answer");
+      expect((await getSnap(pair.A)).reason).toBe("no_answer");
     } finally {
-      await ctxA.close();
-      await ctxB.close();
+      await pair.close();
     }
   });
 });
