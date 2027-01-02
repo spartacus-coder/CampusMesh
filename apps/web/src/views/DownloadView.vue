@@ -13,6 +13,7 @@ import {
   HardDrive,
 } from "lucide-vue-next";
 import { Badge } from "@campusmesh/ui";
+import { APP_VERSION } from "../stores/update";
 
 type DetectedOS = "windows" | "android" | "macos" | "linux" | "ios" | "unknown";
 
@@ -68,6 +69,10 @@ const windowsPortableUrl =
   "https://github.com/spartacus-coder/CampusMesh/releases/latest/download/CampusMesh-portable.exe";
 const androidDownloadUrl =
   "https://github.com/spartacus-coder/CampusMesh/releases/latest/download/CampusMesh.apk";
+const macArmDownloadUrl =
+  "https://github.com/spartacus-coder/CampusMesh/releases/latest/download/CampusMesh-macOS-arm64.dmg";
+const macX64DownloadUrl =
+  "https://github.com/spartacus-coder/CampusMesh/releases/latest/download/CampusMesh-macOS-x64.dmg";
 const webAppUrl = "https://campusmesh.pages.dev";
 </script>
 
@@ -87,7 +92,7 @@ const webAppUrl = "https://campusmesh.pages.dev";
           <span
             class="text-xs uppercase tracking-wider font-semibold text-primary bg-primary/10 px-2.5 py-1 rounded-full"
           >
-            v1.0.6 Production Release
+            v{{ APP_VERSION }} Production Release
           </span>
         </div>
         <h1 class="text-3xl md:text-5xl font-extrabold tracking-tight">
@@ -282,13 +287,17 @@ const webAppUrl = "https://campusmesh.pages.dev";
             </div>
             <div class="flex flex-col gap-2 pt-2">
               <a
-                :href="githubReleaseUrl"
-                target="_blank"
-                rel="noopener noreferrer"
+                :href="macArmDownloadUrl"
                 class="flex items-center justify-center gap-2 bg-primary/10 hover:bg-primary text-primary hover:text-white px-4 py-2.5 rounded-xl font-medium text-xs transition-colors"
               >
                 <Download class="h-4 w-4" />
-                macOS Releases (ARM64 / x64)
+                macOS Apple Silicon (ARM64 .dmg)
+              </a>
+              <a
+                :href="macX64DownloadUrl"
+                class="flex items-center justify-center gap-2 bg-primary/10 hover:bg-primary text-primary hover:text-white px-4 py-2 rounded-xl font-medium text-xs transition-colors"
+              >
+                macOS Intel (x64 .dmg)
               </a>
             </div>
           </div>
@@ -402,7 +411,7 @@ const webAppUrl = "https://campusmesh.pages.dev";
       <footer
         class="flex flex-col md:flex-row items-center justify-between text-xs text-textMuted border-t border-border pt-6 gap-3"
       >
-        <span>CampusMesh v1.0.6 — Licensed under MIT</span>
+        <span>CampusMesh v{{ APP_VERSION }} — Licensed under MIT</span>
         <div class="flex items-center gap-4">
           <a
             :href="githubReleaseUrl"

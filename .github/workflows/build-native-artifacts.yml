@@ -17,7 +17,7 @@ on:
         description: "Release tag (e.g. v2.0.0; defaults to root package.json version)"
         required: false
       min_supported_version:
-        description: "Minimum supported version (blocks older clients when wire format breaks)"
+        description: "Optional override for minimum supported version (defaults to release/min-supported-version.txt)"
         required: false
   push:
     tags:
@@ -48,6 +48,18 @@ jobs:
       - name: Sync Version Across Targets
         run: node scripts/sync-version.mjs
 
+      - name: Verify Tauri Signing Secret Present (Release/Tag Builds)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ("${{ github.event_name }}" -eq "push" -or "${{ github.event.inputs.release_tag }}" -ne "" -or "${{ github.event.inputs.target }}" -eq "all") {
+            if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+              Write-Error "TAURI_SIGNING_PRIVATE_KEY secret is required for release/tag builds."
+              exit 1
+            }
+          }
+
       - name: Install Rust Stable
         uses: dtolnay/rust-toolchain@stable
 
@@ -68,6 +80,44 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
+      - name: Stage Stable & Versioned Windows Artifacts and Verify Signature
+        shell: pwsh
+        run: |
+          $ver = (node -p "require('./package.json').version").Trim()
+          $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
+          $sig = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $sig) {
+            if ("${{ github.event_name }}" -eq "push" -or "${{ github.event.inputs.release_tag }}" -ne "" -or "${{ github.event.inputs.target }}" -eq "all") {
+              Write-Error "No .exe.sig updater signature was produced in $nsisDir."
+              exit 1
+            }
+          }
+
+          if (Test-Path "apps/desktop/src-tauri/target/release/campusmesh-desktop.exe") {
+            Copy-Item "apps/desktop/src-tauri/target/release/campusmesh-desktop.exe" "$nsisDir/CampusMesh_${ver}_portable.exe" -Force
+            Copy-Item "apps/desktop/src-tauri/target/release/campusmesh-desktop.exe" "$nsisDir/CampusMesh-portable.exe" -Force
+            if (Test-Path "apps/desktop/src-tauri/swarm-runtime") {
+              $zipStage = "apps/desktop/src-tauri/target/release/portable-stage"
+              Remove-Item $zipStage -Recurse -Force -ErrorAction SilentlyContinue
+              New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
+              Copy-Item "apps/desktop/src-tauri/target/release/campusmesh-desktop.exe" "$zipStage\CampusMesh-portable.exe" -Force
+              Copy-Item "apps/desktop/src-tauri/swarm-runtime" "$zipStage\swarm-runtime" -Recurse -Force
+              Compress-Archive -Path "$zipStage\*" -DestinationPath "$nsisDir/CampusMesh-portable-swarm.zip" -Force
+            }
+          }
+
+          $setupExe = Get-ChildItem -Path $nsisDir -Filter "*_${ver}_*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $setupExe) {
+            $setupExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Where-Object { $_.Name -ne "CampusMesh-setup.exe" } | Select-Object -First 1
+          }
+          if ($setupExe) {
+            Copy-Item $setupExe.FullName "$nsisDir/CampusMesh-setup.exe" -Force
+          } else {
+            Write-Error "No NSIS setup executable found in $nsisDir."
+            exit 1
+          }
+          Get-ChildItem $nsisDir
+
       - name: Upload Windows Artifact to Workflow
         uses: actions/upload-artifact@v4
         with:
@@ -75,6 +125,7 @@ jobs:
           path: |
             apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
             apps/desktop/src-tauri/target/release/bundle/nsis/*.exe.sig
+            apps/desktop/src-tauri/target/release/bundle/nsis/CampusMesh-portable-swarm.zip
 
   build-desktop-macos:
     name: Build macOS (${{ matrix.target }}) — Unsigned / Not Notarized
@@ -101,6 +152,17 @@ jobs:
       - name: Sync Version Across Targets
         run: node scripts/sync-version.mjs
 
+      - name: Verify Tauri Signing Secret Present (Release/Tag Builds)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] || [ -n "${{ github.event.inputs.release_tag }}" ] || [ "${{ github.event.inputs.target }}" = "all" ]; then
+            if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+              echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is required for release/tag builds."
+              exit 1
+            fi
+          fi
+
       - name: Install Rust Target
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -123,14 +185,50 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
+      - name: Rename macOS Artifacts, Stage Stable DMG, and Verify Signature
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          TARGET="${{ matrix.target }}"
+          if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+            ARCH="aarch64"
+            STABLE_DMG="CampusMesh-macOS-arm64.dmg"
+          else
+            ARCH="x64"
+            STABLE_DMG="CampusMesh-macOS-x64.dmg"
+          fi
+
+          BUNDLE_DIR="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
+          mkdir -p macos-artifacts
+
+          TAR_SRC=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name "*.app.tar.gz" | head -n 1)
+          if [ -z "$TAR_SRC" ]; then
+            echo "::error::No .app.tar.gz bundle produced for ${TARGET}"
+            exit 1
+          fi
+          cp "$TAR_SRC" "macos-artifacts/CampusMesh_${VER}_${ARCH}.app.tar.gz"
+
+          SIG_SRC="${TAR_SRC}.sig"
+          if [ -f "$SIG_SRC" ]; then
+            cp "$SIG_SRC" "macos-artifacts/CampusMesh_${VER}_${ARCH}.app.tar.gz.sig"
+          else
+            if [ "${{ github.event_name }}" = "push" ] || [ -n "${{ github.event.inputs.release_tag }}" ] || [ "${{ github.event.inputs.target }}" = "all" ]; then
+              echo "::error::No .app.tar.gz.sig updater signature was produced for ${TARGET}"
+              exit 1
+            fi
+          fi
+
+          DMG_SRC=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1)
+          if [ -n "$DMG_SRC" ]; then
+            cp "$DMG_SRC" "macos-artifacts/CampusMesh_${VER}_${ARCH}.dmg"
+            cp "$DMG_SRC" "macos-artifacts/${STABLE_DMG}"
+          fi
+          ls -la macos-artifacts/
+
       - name: Upload macOS Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CampusMesh-macOS-${{ matrix.target }}
-          path: |
-            apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.tar.gz
-            apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.tar.gz.sig
+          path: macos-artifacts/*
 
   build-mobile-android:
     name: Build Signed Android Release APK
@@ -158,6 +256,25 @@ jobs:
 
       - name: Sync Version Across Targets
         run: node scripts/sync-version.mjs
+
+      - name: Verify Android Signing Secrets Present (Release/Tag Builds)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] || [ -n "${{ github.event.inputs.release_tag }}" ] || [ "${{ github.event.inputs.target }}" = "all" ]; then
+            MISSING=""
+            [ -z "$ANDROID_KEYSTORE_BASE64" ] && MISSING="$MISSING ANDROID_KEYSTORE_BASE64"
+            [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && MISSING="$MISSING ANDROID_KEYSTORE_PASSWORD"
+            [ -z "$ANDROID_KEY_ALIAS" ] && MISSING="$MISSING ANDROID_KEY_ALIAS"
+            [ -z "$ANDROID_KEY_PASSWORD" ] && MISSING="$MISSING ANDROID_KEY_PASSWORD"
+            if [ -n "$MISSING" ]; then
+              echo "::error::Missing required Android signing secrets for release/tag build:$MISSING"
+              exit 1
+            fi
+          fi
 
       - name: Install Dependencies
         run: pnpm install --no-frozen-lockfile
@@ -198,6 +315,9 @@ jobs:
           if [ -n "$APK_SRC" ]; then
             cp "$APK_SRC" "artifacts/CampusMesh_${VER}.apk"
             cp "$APK_SRC" "artifacts/CampusMesh.apk"
+          else
+            echo "::error::No release APK produced."
+            exit 1
           fi
           ls -la artifacts/
 
@@ -208,9 +328,13 @@ jobs:
           path: artifacts/*.apk
 
   publish-update-manifest:
-    name: Generate latest.json & Publish GitHub Release
+    name: Generate & Validate latest.json and Publish GitHub Release
     needs: [build-desktop-windows, build-desktop-macos, build-mobile-android]
-    if: always() && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+    if: >-
+      (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      contains(needs.*.result, 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -234,15 +358,18 @@ jobs:
             TAG="${{ github.event.inputs.release_tag }}"
           fi
           if [ -z "$TAG" ]; then TAG="v${VER}"; fi
-          MIN_VER="${{ github.event.inputs.min_supported_version }}"
-          if [ -z "$MIN_VER" ]; then MIN_VER="$VER"; fi
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
-          node scripts/generate-latest-json.mjs \
-            --dir release-artifacts \
-            --tag "$TAG" \
-            --min-version "$MIN_VER" \
-            --out latest.json
+
+          ARGS=(--dir release-artifacts --tag "$TAG" --out latest.json)
+          MIN_OVERRIDE="${{ github.event.inputs.min_supported_version }}"
+          if [ -n "$MIN_OVERRIDE" ]; then
+            ARGS+=(--min-version "$MIN_OVERRIDE")
+          fi
+          node scripts/generate-latest-json.mjs "${ARGS[@]}"
           cat latest.json
+
+      - name: Validate latest.json Schema (Tauri Static Updater Compatibility)
+        run: node scripts/validate-latest-json.mjs latest.json
 
       - name: Publish Release Assets & latest.json
         uses: softprops/action-gh-release@v2

@@ -10,7 +10,9 @@
 
 Single source of truth for version: root `package.json`. Run `node scripts/sync-version.mjs` (automated in CI) to propagate `version` into `apps/web/package.json`, `apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/src-tauri/Cargo.toml`, and Android `versionName` / `versionCode` (`major*10000 + minor*100 + patch`).
 
-After building platform artifacts, CI runs `scripts/generate-latest-json.mjs` to produce and publish the `latest.json` update manifest as a GitHub Release asset.
+After building platform artifacts, CI runs `scripts/generate-latest-json.mjs` and validates the output with `scripts/validate-latest-json.mjs` before publishing `latest.json` as a GitHub Release asset. `minSupportedVersion` is read from `release/min-supported-version.txt` (overrideable via workflow input) and never defaults to the release version.
+
+`latest.json` keeps Android at the top level (`"android": { url, sha256, versionCode }`) because Tauri's static updater requires `{ url, signature }` on every entry inside `platforms`.
 
 ---
 
