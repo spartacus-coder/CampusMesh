@@ -141,26 +141,34 @@ async function tauriInvoke<T>(
   args: Record<string, unknown> = {},
 ): Promise<T | null> {
   if (typeof window === "undefined") return null;
-  const w = window as unknown as {
-    __TAURI_INTERNALS__?: {
-      invoke?: (c: string, a: Record<string, unknown>) => Promise<T>;
-    };
-    __TAURI__?: {
-      core?: { invoke?: (c: string, a: Record<string, unknown>) => Promise<T> };
-    };
-  };
-
   try {
-    if (w.__TAURI_INTERNALS__?.invoke) {
-      return await w.__TAURI_INTERNALS__.invoke(cmd, args);
-    }
-    if (w.__TAURI__?.core?.invoke) {
-      return await w.__TAURI__.core.invoke(cmd, args);
-    }
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<T>(cmd, args);
   } catch (err) {
     console.warn(`[CampusMesh Native] Tauri invoke '${cmd}' failed:`, err);
+    return null;
   }
-  return null;
+}
+
+async function tauriListen<T = Record<string, unknown>>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<(() => void) | null> {
+  if (typeof window === "undefined") return null;
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<T>(eventName, (e) => {
+      if (e?.payload !== undefined) {
+        handler(e.payload);
+      }
+    });
+  } catch (err) {
+    console.warn(
+      `[CampusMesh Native] Tauri listen '${eventName}' failed:`,
+      err,
+    );
+    return null;
+  }
 }
 
 let activeCallNotification: Notification | null = null;
@@ -417,19 +425,9 @@ export const nativeService = {
         localFingerprint,
       });
 
-      const w = window as unknown as {
-        __TAURI__?: {
-          event?: {
-            listen?: (
-              event: string,
-              handler: (e: { payload: Record<string, unknown> }) => void,
-            ) => Promise<() => void>;
-          };
-        };
-      };
-      if (w.__TAURI__?.event?.listen) {
-        await w.__TAURI__.event.listen("lan-peer-discovered", (e) => {
-          const raw = e?.payload;
+      await tauriListen<Record<string, unknown>>(
+        "lan-peer-discovered",
+        (raw) => {
           if (raw && typeof raw.fingerprint === "string") {
             onPeerDiscovered({
               fingerprint: raw.fingerprint,
@@ -441,15 +439,17 @@ export const nativeService = {
               timestamp: Number(raw.timestamp || Date.now()),
             });
           }
-        });
-        if (onDirectMessage) {
-          await w.__TAURI__.event.listen("lan-direct-message", (e) => {
-            const raw = e?.payload;
+        },
+      );
+      if (onDirectMessage) {
+        await tauriListen<Record<string, unknown>>(
+          "lan-direct-message",
+          (raw) => {
             if (raw && typeof raw.payload === "string") {
               onDirectMessage(raw.payload, String(raw.remote_ip || "lan"));
             }
-          });
-        }
+          },
+        );
       }
       return;
     }
@@ -931,22 +931,7 @@ export const nativeService = {
     handler: (payload: Record<string, unknown>) => void,
   ): Promise<(() => void) | null> {
     if (!this.isTauri) return null;
-    const w = window as unknown as {
-      __TAURI__?: {
-        event?: {
-          listen?: (
-            event: string,
-            cb: (e: { payload: Record<string, unknown> }) => void,
-          ) => Promise<() => void>;
-        };
-      };
-    };
-    if (w.__TAURI__?.event?.listen) {
-      return await w.__TAURI__.event.listen(eventName, (e) => {
-        if (e?.payload) handler(e.payload);
-      });
-    }
-    return null;
+    return tauriListen<Record<string, unknown>>(eventName, handler);
   },
 
   // === Android In-App Updater ===
