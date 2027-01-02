@@ -46,7 +46,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNCMkI5OTBBMTM0NEIyNzMKUldSenNrUVRDcGtyTzRhV0s5alFGdFppNnVrc3pOcmFPRmJoV3dLOHViN2pDVVpkeUFPUlZMam0K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYwQTZCODFENjBCN0E0OTUKUldTVnBMZGdIYmltWUJ3MC9oaXZIQWl1OXgvRzVMem1DVHNoMUR6WnBhRVh0ZjYrSEJMKzdtVGIK",
       "endpoints": [
         "https://github.com/spartacus-coder/CampusMesh/releases/latest/download/latest.json"
       ]
