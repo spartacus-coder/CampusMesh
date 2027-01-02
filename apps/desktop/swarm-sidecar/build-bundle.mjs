@@ -37,14 +37,24 @@ function ensureSidecarDepsInstalled() {
   }
 }
 
+function ensurePlaceholderRuntimeDir(reason) {
+  fs.rmSync(outDir, { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(outDir, "README.txt"),
+    `${reason}\nCampusMesh desktop gracefully falls back to WebRTC/LAN/Nostr transports when Bare runtime binaries are absent.\n`,
+    "utf8",
+  );
+}
+
 function main() {
   ensureSidecarDepsInstalled();
 
   const runtimeInfo = getBareBinaryPkgName();
   if (!runtimeInfo) {
-    console.warn(
-      `[SwarmSidecar] No prebuilt Bare runtime mapping for ${getHostTriple()}.`,
-    );
+    const msg = `[SwarmSidecar] No prebuilt Bare runtime mapping for ${getHostTriple()}.`;
+    console.warn(msg);
+    ensurePlaceholderRuntimeDir(msg);
     return;
   }
 
@@ -55,7 +65,9 @@ function main() {
     runtimeInfo.bin,
   );
   if (!fs.existsSync(runtimeSrc)) {
-    console.warn(`[SwarmSidecar] Missing Bare runtime binary at ${runtimeSrc}`);
+    const msg = `[SwarmSidecar] Missing Bare runtime binary at ${runtimeSrc}`;
+    console.warn(msg);
+    ensurePlaceholderRuntimeDir(msg);
     return;
   }
 
