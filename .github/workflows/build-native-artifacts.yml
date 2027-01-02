@@ -19,6 +19,11 @@ on:
       min_supported_version:
         description: "Optional override for minimum supported version (defaults to release/min-supported-version.txt)"
         required: false
+      publish:
+        description: "Publish GitHub Release & latest.json (requires target == 'all' and all signing secrets)"
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "v*"
@@ -48,14 +53,15 @@ jobs:
       - name: Sync Version Across Targets
         run: node scripts/sync-version.mjs
 
-      - name: Verify Tauri Signing Secret Present (Release/Tag Builds)
+      - name: Verify Tauri Signing Secret Present (Publish Builds)
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          WILL_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.target == 'all') }}
         run: |
-          if ("${{ github.event_name }}" -eq "push" -or "${{ github.event.inputs.release_tag }}" -ne "" -or "${{ github.event.inputs.target }}" -eq "all") {
+          if ($env:WILL_PUBLISH -eq "true") {
             if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
-              Write-Error "TAURI_SIGNING_PRIVATE_KEY secret is required for release/tag builds."
+              Write-Error "TAURI_SIGNING_PRIVATE_KEY secret is required when publishing a release."
               exit 1
             }
           }
@@ -82,15 +88,15 @@ jobs:
 
       - name: Stage Stable & Versioned Windows Artifacts and Verify Signature
         shell: pwsh
+        env:
+          WILL_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.target == 'all') }}
         run: |
           $ver = (node -p "require('./package.json').version").Trim()
           $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
           $sig = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $sig) {
-            if ("${{ github.event_name }}" -eq "push" -or "${{ github.event.inputs.release_tag }}" -ne "" -or "${{ github.event.inputs.target }}" -eq "all") {
-              Write-Error "No .exe.sig updater signature was produced in $nsisDir."
-              exit 1
-            }
+          if (-not $sig -and $env:WILL_PUBLISH -eq "true") {
+            Write-Error "No .exe.sig updater signature was produced in $nsisDir."
+            exit 1
           }
 
           if (Test-Path "apps/desktop/src-tauri/target/release/campusmesh-desktop.exe") {
@@ -152,15 +158,14 @@ jobs:
       - name: Sync Version Across Targets
         run: node scripts/sync-version.mjs
 
-      - name: Verify Tauri Signing Secret Present (Release/Tag Builds)
+      - name: Verify Tauri Signing Secret Present (Publish Builds)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          WILL_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.target == 'all') }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ] || [ -n "${{ github.event.inputs.release_tag }}" ] || [ "${{ github.event.inputs.target }}" = "all" ]; then
-            if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-              echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is required for release/tag builds."
-              exit 1
-            fi
+          if [ "$WILL_PUBLISH" = "true" ] && [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is required when publishing a release."
+            exit 1
           fi
 
       - name: Install Rust Target
@@ -186,6 +191,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
       - name: Rename macOS Artifacts, Stage Stable DMG, and Verify Signature
+        env:
+          WILL_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.target == 'all') }}
         run: |
           VER=$(node -p "require('./package.json').version")
           TARGET="${{ matrix.target }}"
@@ -210,11 +217,9 @@ jobs:
           SIG_SRC="${TAR_SRC}.sig"
           if [ -f "$SIG_SRC" ]; then
             cp "$SIG_SRC" "macos-artifacts/CampusMesh_${VER}_${ARCH}.app.tar.gz.sig"
-          else
-            if [ "${{ github.event_name }}" = "push" ] || [ -n "${{ github.event.inputs.release_tag }}" ] || [ "${{ github.event.inputs.target }}" = "all" ]; then
-              echo "::error::No .app.tar.gz.sig updater signature was produced for ${TARGET}"
-              exit 1
-            fi
+          elif [ "$WILL_PUBLISH" = "true" ]; then
+            echo "::error::No .app.tar.gz.sig updater signature was produced for ${TARGET}"
+            exit 1
           fi
 
           DMG_SRC=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1)
@@ -257,21 +262,22 @@ jobs:
       - name: Sync Version Across Targets
         run: node scripts/sync-version.mjs
 
-      - name: Verify Android Signing Secrets Present (Release/Tag Builds)
+      - name: Verify Android Signing Secrets Present (Publish Builds)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          WILL_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.target == 'all') }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ] || [ -n "${{ github.event.inputs.release_tag }}" ] || [ "${{ github.event.inputs.target }}" = "all" ]; then
+          if [ "$WILL_PUBLISH" = "true" ]; then
             MISSING=""
             [ -z "$ANDROID_KEYSTORE_BASE64" ] && MISSING="$MISSING ANDROID_KEYSTORE_BASE64"
             [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && MISSING="$MISSING ANDROID_KEYSTORE_PASSWORD"
             [ -z "$ANDROID_KEY_ALIAS" ] && MISSING="$MISSING ANDROID_KEY_ALIAS"
             [ -z "$ANDROID_KEY_PASSWORD" ] && MISSING="$MISSING ANDROID_KEY_PASSWORD"
             if [ -n "$MISSING" ]; then
-              echo "::error::Missing required Android signing secrets for release/tag build:$MISSING"
+              echo "::error::Missing required Android signing secrets when publishing a release:$MISSING"
               exit 1
             fi
           fi
@@ -331,7 +337,7 @@ jobs:
     name: Generate & Validate latest.json and Publish GitHub Release
     needs: [build-desktop-windows, build-desktop-macos, build-mobile-android]
     if: >-
-      (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') &&
+      (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.target == 'all')) &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
       contains(needs.*.result, 'success')

@@ -12,6 +12,12 @@ Single source of truth for version: root `package.json`. Run `node scripts/sync-
 
 After building platform artifacts, CI runs `scripts/generate-latest-json.mjs` and validates the output with `scripts/validate-latest-json.mjs` before publishing `latest.json` as a GitHub Release asset. `minSupportedVersion` is read from `release/min-supported-version.txt` (overrideable via workflow input) and never defaults to the release version.
 
+**Manual vs. Publish Workflow Runs:**
+
+- Tag pushes (`v*`) always enforce all signing secrets (Tauri `.sig` + all 4 Android keystore secrets) and publish the GitHub Release + `latest.json` when all builds succeed.
+- Manual `workflow_dispatch` runs default to `publish: false` and only upload workflow artifacts as test builds.
+- To publish from a manual run, set both `publish: true` **and** `target: all` (which enables the same strict signing checks and release gate).
+
 `latest.json` keeps Android at the top level (`"android": { url, sha256, versionCode }`) because Tauri's static updater requires `{ url, signature }` on every entry inside `platforms`.
 
 ---
