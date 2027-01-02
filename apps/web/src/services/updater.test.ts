@@ -48,7 +48,7 @@ describe("Shared In-App Updater helpers", () => {
     );
   });
 
-  it("should parse valid latest.json manifest and reject bad signature or sha256", () => {
+  it("should parse valid latest.json manifest and reject bad signature, sha256, or android inside platforms", () => {
     const validSha = "a".repeat(64);
     const validSig = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu";
     const parsed = parseUpdateManifest({
@@ -58,20 +58,40 @@ describe("Shared In-App Updater helpers", () => {
       minSupportedVersion: "2.0.0",
       platforms: {
         "windows-x86_64": {
-          url: "https://github.com/spartacus-coder/CampusMesh/releases/download/v2.0.0/CampusMesh-setup.exe",
+          url: "https://github.com/spartacus-coder/CampusMesh/releases/download/v2.0.0/CampusMesh_2.0.0_x64-setup.exe",
           signature: validSig,
         },
-        android: {
-          url: "https://github.com/spartacus-coder/CampusMesh/releases/download/v2.0.0/CampusMesh.apk",
-          sha256: validSha,
-          versionCode: 8,
+        "darwin-aarch64": {
+          url: "https://github.com/spartacus-coder/CampusMesh/releases/download/v2.0.0/CampusMesh_2.0.0_aarch64.app.tar.gz",
+          signature: validSig,
         },
+      },
+      android: {
+        url: "https://github.com/spartacus-coder/CampusMesh/releases/download/v2.0.0/CampusMesh_2.0.0.apk",
+        sha256: validSha,
+        versionCode: 20000,
       },
     });
     expect(parsed.version).toBe("2.0.0");
     expect(parsed.minSupportedVersion).toBe("2.0.0");
     expect(parsed.platforms["windows-x86_64"]?.signature).toBe(validSig);
-    expect(parsed.platforms.android?.versionCode).toBe(8);
+    expect(parsed.platforms["darwin-aarch64"]?.signature).toBe(validSig);
+    expect(parsed.android?.versionCode).toBe(20000);
+
+    // Reject android placed inside platforms (breaks Tauri static updater parsing)
+    expect(() =>
+      parseUpdateManifest({
+        version: "2.0.0",
+        pub_date: "2027-01-01T00:00:00Z",
+        platforms: {
+          android: {
+            url: "https://example.com/app.apk",
+            sha256: validSha,
+            versionCode: 20000,
+          },
+        },
+      }),
+    ).toThrow(/top-level/);
 
     // Reject missing/short desktop signature
     expect(() =>
@@ -87,17 +107,29 @@ describe("Shared In-App Updater helpers", () => {
       }),
     ).toThrow(/signature/);
 
-    // Reject invalid Android sha256
+    // Reject arbitrary platforms entry without signature
     expect(() =>
       parseUpdateManifest({
         version: "2.0.0",
         pub_date: "2027-01-01T00:00:00Z",
         platforms: {
-          android: {
-            url: "https://example.com/app.apk",
-            sha256: "not-hex",
-            versionCode: 8,
+          "linux-x86_64": {
+            url: "https://example.com/app.AppImage",
           },
+        },
+      }),
+    ).toThrow(/signature/);
+
+    // Reject invalid Android sha256
+    expect(() =>
+      parseUpdateManifest({
+        version: "2.0.0",
+        pub_date: "2027-01-01T00:00:00Z",
+        platforms: {},
+        android: {
+          url: "https://example.com/app.apk",
+          sha256: "not-hex",
+          versionCode: 20000,
         },
       }),
     ).toThrow(/sha256/);
@@ -107,12 +139,11 @@ describe("Shared In-App Updater helpers", () => {
       parseUpdateManifest({
         version: "2.0.0",
         pub_date: "2027-01-01T00:00:00Z",
-        platforms: {
-          android: {
-            url: "http://insecure.example/app.apk",
-            sha256: validSha,
-            versionCode: 8,
-          },
+        platforms: {},
+        android: {
+          url: "http://insecure.example/app.apk",
+          sha256: validSha,
+          versionCode: 20000,
         },
       }),
     ).toThrow(/HTTPS/);

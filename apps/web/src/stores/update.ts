@@ -13,7 +13,7 @@ import {
 import { nativeService } from "../services/native";
 
 export const APP_VERSION =
-  (import.meta.env?.VITE_APP_VERSION as string | undefined) || "1.0.6";
+  (import.meta.env?.VITE_APP_VERSION as string | undefined) || "2.0.0";
 
 export type UpdateMode = "native" | "pwa";
 
@@ -186,10 +186,10 @@ export const useUpdateStore = defineStore("update", () => {
         return;
       }
 
-      if (nativeService.isAndroid && m.platforms.android) {
+      if (nativeService.isAndroid && m.android) {
         const res = await nativeService.downloadAndInstallApk(
-          m.platforms.android.url,
-          m.platforms.android.sha256,
+          m.android.url,
+          m.android.sha256,
         );
         progress.value = 100;
         if (res === "needs_permission") {

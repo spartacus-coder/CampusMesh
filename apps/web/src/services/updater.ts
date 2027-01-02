@@ -25,12 +25,18 @@ export interface UpdateManifest {
   notes: string;
   pub_date: string;
   minSupportedVersion: string;
+  /**
+   * Tauri static updater format: EVERY entry in `platforms` MUST have `{ url, signature }`.
+   * Non-Tauri targets (like Android APK) live at the top level so `tauri-plugin-updater`
+   * deserializes `HashMap<String, ReleaseManifestPlatform>` cleanly.
+   */
   platforms: {
     "windows-x86_64"?: DesktopPlatformAsset | undefined;
     "darwin-aarch64"?: DesktopPlatformAsset | undefined;
     "darwin-x86_64"?: DesktopPlatformAsset | undefined;
-    android?: AndroidPlatformAsset | undefined;
+    [key: string]: DesktopPlatformAsset | undefined;
   };
+  android?: AndroidPlatformAsset | undefined;
 }
 
 export interface SnoozeState {
@@ -168,24 +174,26 @@ export function parseUpdateManifest(raw: unknown): UpdateManifest {
     throw new Error("Update manifest missing platforms object");
   }
   const p = m["platforms"] as Record<string, unknown>;
+  const platforms: UpdateManifest["platforms"] = {};
+  for (const [key, value] of Object.entries(p)) {
+    if (key === "android") {
+      throw new Error(
+        "android must be a top-level field, not inside platforms (breaks Tauri updater)",
+      );
+    }
+    const parsed = parseDesktopAsset(value, key);
+    if (parsed) {
+      platforms[key] = parsed;
+    }
+  }
 
   return {
     version: m["version"].trim(),
     notes: typeof m["notes"] === "string" ? m["notes"] : "",
     pub_date: m["pub_date"].trim(),
     minSupportedVersion: minSupported.trim(),
-    platforms: {
-      "windows-x86_64": parseDesktopAsset(
-        p["windows-x86_64"],
-        "windows-x86_64",
-      ),
-      "darwin-aarch64": parseDesktopAsset(
-        p["darwin-aarch64"],
-        "darwin-aarch64",
-      ),
-      "darwin-x86_64": parseDesktopAsset(p["darwin-x86_64"], "darwin-x86_64"),
-      android: parseAndroidAsset(p["android"]),
-    },
+    platforms,
+    android: parseAndroidAsset(m["android"]),
   };
 }
 
